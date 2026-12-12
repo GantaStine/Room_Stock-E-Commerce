@@ -1,0 +1,1476 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Mail\AdminOtpMail;
+use App\Models\AdminOtpChallenge;
+use App\Models\Branch;
+use App\Models\Category;
+use App\Models\CustomerOrder;
+use App\Models\Inventory;
+use App\Models\Payment;
+use App\Models\Product;
+use App\Models\ProductVariant;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
+use Tests\TestCase;
+
+class RoomstockFlowTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-test-key',
+            'services.midtrans.is_production' => false,
+        ]);
+    }
+
+    public function test_customer_checkout_reserves_stock_for_the_selected_branch(): void
+    {
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock Handil',
+            'payment_account_number' => '1234567890',
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'jambi-boxy-tee',
+            'price' => 500000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-MNS-101',
+            'cost_price' => 300000,
+        ]);
+        $inventory = Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 4,
+        ]);
+        $customer = User::create([
+            'name' => 'Pelanggan',
+            'email' => 'customer@example.com',
+            'password' => 'password-long',
+            'role' => 'customer',
+        ]);
+        $this->assertSame('customer', $customer->role);
+        $this->assertTrue($customer->is_active);
+        $cart = $customer->cart()->create();
+        $cart->items()->create(['product_variant_id' => $variant->id, 'branch_id' => $branch->id, 'quantity' => 2]);
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'pickup',
+            'payment_method' => 'bank_transfer',
+            'recipient_name' => 'Pelanggan',
+            'recipient_phone' => '08123456789',
+        ])->assertRedirect(route('orders.index'));
+
+        $this->assertDatabaseHas('orders', ['user_id' => $customer->id, 'status' => 'awaiting_payment', 'total' => 1000000]);
+        $this->assertDatabaseHas('payments', ['method' => 'bank_transfer', 'amount' => 1000000]);
+        $this->assertDatabaseHas('inventories', ['id' => $inventory->id, 'qty_reserved' => 2, 'qty_on_hand' => 4]);
+        $this->assertDatabaseMissing('cart_items', ['cart_id' => $cart->id]);
+        $this->get(route('orders.index'))
+            ->assertOk()
+            ->assertSee('Bayar aman melalui Midtrans')
+            ->assertSee('Bayar melalui Midtrans');
+    }
+
+    public function test_staff_dashboard_requires_a_verified_otp_session(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $staff = User::create([
+            'name' => 'Owner Roomstock',
+            'email' => 'owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($staff)->get(route('admin.dashboard'))->assertForbidden();
+        auth()->logout();
+
+        AdminOtpChallenge::create([
+            'user_id' => $staff->id,
+            'code_hash' => Hash::make('123456'),
+            'expires_at' => now()->addMinutes(3),
+        ]);
+        $this->withSession(['pending_admin_email' => $staff->email])
+            ->post(route('admin.otp.verify'), ['code' => '123456'])
+            ->assertRedirect(route('admin.dashboard'));
+        $this->get(route('admin.dashboard'))
+            ->assertOk()
+            ->assertSee('OWNER')
+            ->assertSee('Panel Admin');
+    }
+
+    public function test_admin_otp_is_sent_to_the_staff_email(): void
+    {
+        Mail::fake();
+        User::create([
+            'name' => 'Branch Admin',
+            'email' => 'admin@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi'])->id,
+        ]);
+
+        $this->post(route('admin.otp.request'), [
+            'email' => 'admin@example.com',
+            'password' => 'password-long',
+        ])->assertRedirect(route('store.home'))->assertSessionHas('pending_admin_email', 'admin@example.com');
+
+        $this->assertDatabaseHas('admin_otp_challenges', ['attempts' => 0, 'consumed_at' => null]);
+        Mail::assertSent(AdminOtpMail::class, function (AdminOtpMail $mail): bool {
+            return $mail->hasTo('admin@example.com') && preg_match('/^\d{6}$/', $mail->code) === 1;
+        });
+    }
+
+    public function test_branch_manager_role_is_not_accepted_as_staff(): void
+    {
+        Mail::fake();
+        $staff = User::create([
+            'name' => 'Legacy Branch Manager',
+            'email' => 'legacy-manager@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_manager',
+        ]);
+
+        $this->post(route('admin.otp.request'), [
+            'email' => $staff->email,
+            'password' => 'password-long',
+        ])->assertSessionHasErrors('email');
+
+        Mail::assertNothingSent();
+    }
+
+    public function test_staff_can_resend_an_otp_and_previous_code_is_invalidated(): void
+    {
+        Mail::fake();
+        $staff = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'resend-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->post(route('admin.otp.request'), [
+            'email' => $staff->email,
+            'password' => 'password-long',
+        ])->assertSessionHas('pending_admin_email', $staff->email);
+        $previousChallenge = AdminOtpChallenge::where('user_id', $staff->id)->firstOrFail();
+
+        $this->post(route('admin.otp.resend'))
+            ->assertSessionHas('pending_admin_email', $staff->email)
+            ->assertSessionHas('otp_sent', 'Kode verifikasi baru telah dikirim ke email staf Anda.');
+
+        $this->assertDatabaseMissing('admin_otp_challenges', ['id' => $previousChallenge->id]);
+        $this->assertSame(
+            1,
+            AdminOtpChallenge::where('user_id', $staff->id)->whereNull('consumed_at')->count(),
+        );
+        Mail::assertSent(AdminOtpMail::class, 2);
+    }
+
+    public function test_canceling_staff_otp_clears_the_challenge_and_returns_to_credentials_form(): void
+    {
+        Mail::fake();
+        $staff = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'cancel-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->post(route('admin.otp.request'), [
+            'email' => $staff->email,
+            'password' => 'password-long',
+        ]);
+        $challenge = AdminOtpChallenge::where('user_id', $staff->id)->firstOrFail();
+        $this->get(route('admin.login'))
+            ->assertOk()
+            ->assertSee('Kirim ulang kode OTP')
+            ->assertSee('Kembali ke Halaman masuk');
+
+        $this->post(route('admin.otp.cancel'))
+            ->assertRedirect(route('admin.login'))
+            ->assertSessionMissing('pending_admin_email');
+
+        $this->assertDatabaseMissing('admin_otp_challenges', ['id' => $challenge->id]);
+        $this->get(route('admin.login'))
+            ->assertOk()
+            ->assertSee('Email Admin')
+            ->assertDontSee('name="code"', false);
+    }
+
+    public function test_staff_otp_resends_share_the_five_attempt_rate_limit(): void
+    {
+        Mail::fake();
+        $staff = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'limited-resend-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->post(route('admin.otp.request'), [
+            'email' => $staff->email,
+            'password' => 'password-long',
+        ]);
+        for ($attempt = 0; $attempt < 4; $attempt++) {
+            $this->post(route('admin.otp.resend'));
+        }
+
+        $this->from(route('admin.login'))
+            ->post(route('admin.otp.resend'))
+            ->assertSessionHasErrors('code');
+
+        Mail::assertSent(AdminOtpMail::class, 5);
+    }
+
+    public function test_staff_account_creation_accepts_an_eight_character_password(): void
+    {
+        $this->artisan('roomstock:create-staff', ['email' => 'owner@example.com'])
+            ->expectsQuestion('Nama staf', 'Roomstock Owner')
+            ->expectsChoice('Peran staf', 'owner', ['owner', 'branch_admin'], true)
+            ->expectsQuestion('Kata sandi (minimal 8 karakter)', 'pass1234')
+            ->expectsQuestion('Ulangi kata sandi', 'pass1234')
+            ->expectsOutputToContain('Akun owner berhasil dibuat untuk owner@example.com.')
+            ->assertExitCode(0);
+
+        $owner = User::where('email', 'owner@example.com')->firstOrFail();
+        $this->assertSame('owner', $owner->role);
+        $this->assertTrue(Hash::check('pass1234', $owner->password));
+    }
+
+    public function test_staff_account_creation_supports_branch_admin_for_a_selected_branch(): void
+    {
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+        ]);
+
+        $this->artisan('roomstock:create-staff', ['email' => 'branch@example.com'])
+            ->expectsQuestion('Nama staf', 'Roomstock Branch Admin')
+            ->expectsChoice('Peran staf', 'branch_admin', ['owner', 'branch_admin'], true)
+            ->expectsChoice('Cabang', 'Handil', ['Handil'], true)
+            ->expectsQuestion('Kata sandi (minimal 8 karakter)', 'pass1234')
+            ->expectsQuestion('Ulangi kata sandi', 'pass1234')
+            ->expectsOutputToContain('Akun branch_admin berhasil dibuat untuk branch@example.com.')
+            ->assertExitCode(0);
+
+        $this->assertDatabaseHas('users', [
+            'email' => 'branch@example.com',
+            'role' => 'branch_admin',
+            'branch_id' => $branch->id,
+        ]);
+    }
+
+    public function test_staff_account_creation_rejects_passwords_shorter_than_eight_characters(): void
+    {
+        $this->artisan('roomstock:create-staff', ['email' => 'owner@example.com'])
+            ->expectsQuestion('Nama staf', 'Roomstock Owner')
+            ->expectsQuestion('Peran staf', 'owner')
+            ->expectsQuestion('Kata sandi (minimal 8 karakter)', 'pass123')
+            ->expectsOutputToContain('Kata sandi harus memiliki minimal 8 karakter.')
+            ->assertExitCode(1);
+
+        $this->assertDatabaseMissing('users', ['email' => 'owner@example.com']);
+    }
+
+    public function test_customer_login_is_limited_after_five_failed_attempts(): void
+    {
+        $credentials = [
+            'email' => 'unknown@example.com',
+            'password' => 'incorrect-password',
+        ];
+
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->post(route('login.submit'), $credentials)->assertSessionHasErrors('email');
+        }
+
+        $this->post(route('login.submit'), $credentials)
+            ->assertSessionHasErrors([
+                'email' => 'Terlalu banyak percobaan masuk. Coba lagi dalam beberapa menit.',
+            ]);
+    }
+
+    public function test_disabled_staff_cannot_complete_an_otp_challenge(): void
+    {
+        $staff = User::create([
+            'name' => 'Branch Admin',
+            'email' => 'disabled-admin@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi'])->id,
+        ]);
+        $challenge = AdminOtpChallenge::create([
+            'user_id' => $staff->id,
+            'code_hash' => Hash::make('123456'),
+            'expires_at' => now()->addMinutes(3),
+        ]);
+        $staff->update(['is_active' => false]);
+
+        $this->from(route('admin.login'))
+            ->withSession(['pending_admin_email' => $staff->email])
+            ->post(route('admin.otp.verify'), ['code' => '123456'])
+            ->assertRedirect(route('admin.login'))
+            ->assertSessionHasErrors('code');
+
+        $this->assertGuest();
+        $this->assertDatabaseHas('admin_otp_challenges', [
+            'id' => $challenge->id,
+            'consumed_at' => null,
+        ]);
+    }
+
+    public function test_staff_otp_rejects_correct_code_after_five_wrong_attempts(): void
+    {
+        $staff = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'locked-otp-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+        $challenge = AdminOtpChallenge::create([
+            'user_id' => $staff->id,
+            'code_hash' => Hash::make('123456'),
+            'expires_at' => now()->addMinutes(3),
+        ]);
+
+        $this->withSession(['pending_admin_email' => $staff->email]);
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->post(route('admin.otp.verify'), ['code' => '999999'])
+                ->assertSessionHasErrors('code');
+        }
+
+        $this->assertDatabaseHas('admin_otp_challenges', [
+            'id' => $challenge->id,
+            'attempts' => 5,
+            'consumed_at' => null,
+        ]);
+
+        $this->post(route('admin.otp.verify'), ['code' => '123456'])
+            ->assertSessionHasErrors([
+                'code' => 'Kode tidak berlaku. Silakan mulai kembali dari halaman masuk admin.',
+            ]);
+
+        $this->assertDatabaseHas('admin_otp_challenges', [
+            'id' => $challenge->id,
+            'attempts' => 5,
+            'consumed_at' => null,
+        ]);
+    }
+
+    public function test_owner_can_save_branch_bank_details_and_private_qris_image(): void
+    {
+        Storage::fake('local');
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'payment-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+        $qrisImage = UploadedFile::fake()->createWithContent(
+            'handil-qris.png',
+            base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+        );
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->patch(route('admin.branches.payment.update', $branch), [
+                'payment_bank_name' => 'Bank Jambi',
+                'payment_account_name' => 'Roomstock Handil',
+                'payment_account_number' => '1234567890',
+                'qris_image' => $qrisImage,
+            ])
+            ->assertRedirect();
+
+        $branch->refresh();
+        $this->assertSame('Bank Jambi', $branch->payment_bank_name);
+        $this->assertSame('Roomstock Handil', $branch->payment_account_name);
+        $this->assertSame('1234567890', $branch->payment_account_number);
+        $this->assertNotNull($branch->qris_image_path);
+        Storage::disk('local')->assertExists($branch->qris_image_path);
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.branches.qris', $branch))
+            ->assertOk();
+    }
+
+    public function test_branch_staff_cannot_change_payment_details_for_any_branch(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $staff = User::create([
+            'name' => 'Handil Admin',
+            'email' => 'payment-staff@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => $branch->id,
+        ]);
+
+        $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
+            ->patch(route('admin.branches.payment.update', $branch), [
+                'payment_bank_name' => 'Unauthorized Bank',
+                'payment_account_name' => 'Unauthorized Account',
+                'payment_account_number' => '00000000',
+            ])
+            ->assertForbidden();
+
+        $this->assertDatabaseHas('branches', [
+            'id' => $branch->id,
+            'payment_bank_name' => null,
+            'payment_account_number' => null,
+        ]);
+    }
+
+    public function test_qris_checkout_shows_the_selected_branch_code_only_to_its_customer(): void
+    {
+        Storage::fake('local');
+        $qrisPath = 'branch-qris/1/handil.png';
+        Storage::disk('local')->put(
+            $qrisPath,
+            base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+        );
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+            'qris_image_path' => $qrisPath,
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'qris-boxy-tee',
+            'price' => 169000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-QRIS-001',
+            'cost_price' => 90000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 3,
+        ]);
+        $customer = User::create([
+            'name' => 'QRIS Customer',
+            'email' => 'qris-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $customer->cart()->create()->items()->create([
+            'product_variant_id' => $variant->id,
+            'branch_id' => $branch->id,
+            'quantity' => 1,
+        ]);
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'pickup',
+            'payment_method' => 'qris',
+            'recipient_name' => 'QRIS Customer',
+            'recipient_phone' => '08123456789',
+        ])->assertRedirect(route('orders.index'));
+
+        $order = CustomerOrder::where('user_id', $customer->id)->firstOrFail();
+        $this->assertDatabaseHas('payments', [
+            'order_id' => $order->id,
+            'method' => 'qris',
+            'provider' => 'midtrans',
+        ]);
+        $this->get(route('orders.index'))
+            ->assertOk()
+            ->assertSee('Bayar aman melalui Midtrans')
+            ->assertSee('Bayar melalui Midtrans')
+            ->assertDontSee(route('orders.qris', $order), false);
+
+        $order->payment()->update([
+            'provider' => 'manual',
+            'destination_qris_image_path' => $qrisPath,
+        ]);
+        $this->get(route('orders.index'))
+            ->assertOk()
+            ->assertSee('Pindai QRIS cabang')
+            ->assertSee(route('orders.qris', $order), false);
+
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'qris-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+        $replacementQris = UploadedFile::fake()->createWithContent(
+            'replacement-qris.png',
+            base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+        );
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->patch(route('admin.branches.payment.update', $branch), ['qris_image' => $replacementQris])
+            ->assertRedirect();
+        Storage::disk('local')->assertExists($qrisPath);
+
+        $this->actingAs($customer)->get(route('orders.qris', $order))->assertOk();
+        $qrisResponse = $this->get(route('orders.qris', $order))->assertOk();
+        $cacheControl = (string) $qrisResponse->headers->get('Cache-Control');
+        $this->assertStringContainsString('private', $cacheControl);
+        $this->assertStringContainsString('no-store', $cacheControl);
+        $this->assertStringNotContainsString('public', $cacheControl);
+
+        $otherCustomer = User::create([
+            'name' => 'Other Customer',
+            'email' => 'other-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $this->actingAs($otherCustomer)->get(route('orders.qris', $order))->assertNotFound();
+    }
+
+    public function test_midtrans_qris_checkout_does_not_require_a_static_branch_qr_code(): void
+    {
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock Handil',
+            'payment_account_number' => '1234567890',
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'no-qris-boxy-tee',
+            'price' => 169000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-NO-QRIS-001',
+            'cost_price' => 90000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 3,
+        ]);
+        $customer = User::create([
+            'name' => 'QRIS Customer',
+            'email' => 'no-qris-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $customer->cart()->create()->items()->create([
+            'product_variant_id' => $variant->id,
+            'branch_id' => $branch->id,
+            'quantity' => 1,
+        ]);
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'pickup',
+            'payment_method' => 'qris',
+            'recipient_name' => 'QRIS Customer',
+            'recipient_phone' => '08123456789',
+        ])->assertRedirect(route('orders.index'));
+
+        $order = CustomerOrder::where('user_id', $customer->id)->firstOrFail();
+        $this->assertDatabaseHas('payments', [
+            'order_id' => $order->id,
+            'method' => 'qris',
+            'provider' => 'midtrans',
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_reserved' => 1,
+        ]);
+    }
+
+    public function test_checkout_does_not_create_an_order_when_stock_is_insufficient(): void
+    {
+        $branch = Branch::create([
+            'code' => 'ARIZONA',
+            'name' => 'Arizona',
+            'address' => 'Jambi',
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock Arizona',
+            'payment_account_number' => '9876543210',
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create(['category_id' => $category->id, 'name' => 'Work Jacket', 'slug' => 'work-jacket', 'price' => 900000]);
+        $variant = ProductVariant::create(['product_id' => $product->id, 'sku' => 'RS-MNS-102', 'cost_price' => 500000]);
+        Inventory::create(['branch_id' => $branch->id, 'product_variant_id' => $variant->id, 'qty_on_hand' => 1]);
+        $customer = User::create(['name' => 'Customer', 'email' => 'stock@example.com', 'password' => 'password-long']);
+        $customer->cart()->create()->items()->create(['product_variant_id' => $variant->id, 'branch_id' => $branch->id, 'quantity' => 2]);
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'pickup',
+            'payment_method' => 'bank_transfer',
+            'recipient_name' => 'Customer',
+            'recipient_phone' => '08123456789',
+        ])->assertSessionHasErrors('cart');
+
+        $this->assertDatabaseMissing('orders', ['user_id' => $customer->id]);
+        $this->assertDatabaseHas('inventories', ['product_variant_id' => $variant->id, 'qty_reserved' => 0]);
+    }
+
+    public function test_cash_checkout_is_limited_to_store_pickup_and_has_a_staff_collection_flow(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Roomstock Boxy Tee',
+            'slug' => 'roomstock-boxy-tee',
+            'price' => 169000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-CASH-001',
+            'cost_price' => 90000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 2,
+        ]);
+        $customer = User::create([
+            'name' => 'Cash Customer',
+            'email' => 'cash-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $customer->cart()->create()->items()->create([
+            'product_variant_id' => $variant->id,
+            'branch_id' => $branch->id,
+            'quantity' => 1,
+        ]);
+
+        $this->actingAs($customer)->get(route('checkout.create'))
+            ->assertOk()
+            ->assertSee('Transfer bank')
+            ->assertSee('QRIS')
+            ->assertSee('Tunai di toko');
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'delivery',
+            'payment_method' => 'cash',
+            'recipient_name' => 'Cash Customer',
+            'recipient_phone' => '08123456789',
+            'shipping_address' => 'Jl. Jambi',
+        ])->assertSessionHasErrors([
+            'payment_method' => 'Pembayaran tunai hanya tersedia untuk pesanan ambil di toko.',
+        ]);
+        $this->assertDatabaseMissing('orders', ['user_id' => $customer->id]);
+
+        $this->post(route('checkout.store'), [
+            'branch_id' => $branch->id,
+            'fulfillment_method' => 'pickup',
+            'payment_method' => 'cash',
+            'recipient_name' => 'Cash Customer',
+            'recipient_phone' => '08123456789',
+        ])->assertRedirect(route('orders.index'));
+
+        $order = CustomerOrder::where('user_id', $customer->id)->firstOrFail();
+        $payment = $order->payment()->firstOrFail();
+        $this->assertDatabaseHas('payments', [
+            'order_id' => $order->id,
+            'method' => 'cash',
+            'status' => 'awaiting_cash',
+        ]);
+        $this->get(route('orders.index'))
+            ->assertOk()
+            ->assertSee('Pembayaran tunai di toko')
+            ->assertDontSee('Unggah bukti pembayaran');
+        $this->post(route('orders.proof', $order), [
+            'proof' => UploadedFile::fake()->createWithContent(
+                'cash-payment.png',
+                base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+            ),
+        ])->assertStatus(422);
+        $this->assertDatabaseHas('payments', ['id' => $payment->id, 'status' => 'awaiting_cash']);
+
+        $otherBranch = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $otherBranchStaff = User::create([
+            'name' => 'Admin Arizona',
+            'email' => 'cash-admin@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => $otherBranch->id,
+        ]);
+        $this->actingAs($otherBranchStaff)->withSession(['admin_otp_verified' => true])
+            ->post(route('admin.payments.collect-cash', $payment))
+            ->assertForbidden();
+        $this->assertDatabaseHas('payments', ['id' => $payment->id, 'status' => 'awaiting_cash']);
+
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'cash-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->post(route('admin.payments.collect-cash', $payment))
+            ->assertRedirect();
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'verified',
+            'verified_by' => $owner->id,
+        ]);
+        $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => 'processing']);
+
+        $this->patch(route('admin.orders.update', $order), ['status' => 'ready_pickup'])->assertRedirect();
+        $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => 'ready_pickup']);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 1,
+            'qty_reserved' => 0,
+        ]);
+
+        $this->patch(route('admin.orders.update', $order), ['status' => 'completed'])->assertRedirect();
+        $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => 'completed']);
+    }
+
+    public function test_branch_staff_cannot_adjust_stock_at_another_branch(): void
+    {
+        $assigned = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $other = Branch::create(['code' => 'PATTIMURA', 'name' => 'Pattimura', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Aksesoris', 'slug' => 'aksesoris']);
+        $product = Product::create(['category_id' => $category->id, 'name' => 'Crossbody Bag', 'slug' => 'crossbody-bag', 'price' => 100000]);
+        $variant = ProductVariant::create(['product_id' => $product->id, 'sku' => 'RS-ACC-101', 'cost_price' => 50000]);
+        Inventory::create(['branch_id' => $other->id, 'product_variant_id' => $variant->id, 'qty_on_hand' => 5]);
+        $staff = User::create([
+            'name' => 'Admin Handil',
+            'email' => 'staff@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => $assigned->id,
+        ]);
+
+        $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
+            ->post(route('admin.inventory.adjust', $variant), [
+                'branch_id' => $other->id,
+                'quantity' => 10,
+                'notes' => 'Tidak boleh lintas cabang',
+            ])->assertForbidden();
+
+        $this->assertDatabaseHas('inventories', ['branch_id' => $other->id, 'product_variant_id' => $variant->id, 'qty_on_hand' => 5]);
+    }
+
+    public function test_delivery_checkout_splits_orders_by_branch_and_calculates_route_fees(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'router.project-osrm.org/route/v1/driving/*' => Http::response([
+                'code' => 'Ok',
+                'routes' => [['distance' => 4500]],
+            ]),
+        ]);
+
+        $branches = collect([
+            ['code' => 'HANDIL', 'name' => 'Handil', 'longitude' => 103.5900, 'latitude' => -1.6200],
+            ['code' => 'ARIZONA', 'name' => 'Arizona', 'longitude' => 103.6000, 'latitude' => -1.6100],
+        ])->map(fn (array $attributes): Branch => Branch::create([
+            ...$attributes,
+            'address' => 'Jambi',
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock',
+            'payment_account_number' => '1234567890',
+        ]));
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'jambi-boxy-tee',
+            'price' => 100000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-MNS-101',
+            'cost_price' => 50000,
+        ]);
+        foreach ($branches as $branch) {
+            Inventory::create([
+                'branch_id' => $branch->id,
+                'product_variant_id' => $variant->id,
+                'qty_on_hand' => 4,
+            ]);
+        }
+
+        $customer = User::create([
+            'name' => 'Pelanggan',
+            'email' => 'split-checkout@example.com',
+            'password' => 'password-long',
+            'role' => 'customer',
+        ]);
+        $cart = $customer->cart()->create();
+        foreach ($branches as $branch) {
+            $cart->items()->create([
+                'product_variant_id' => $variant->id,
+                'branch_id' => $branch->id,
+                'quantity' => 1,
+            ]);
+        }
+
+        $this->actingAs($customer)->post(route('checkout.store'), [
+            'fulfillment_method' => 'delivery',
+            'payment_method' => 'bank_transfer',
+            'recipient_name' => 'Pelanggan',
+            'recipient_phone' => '08123456789',
+            'shipping_address' => 'Jl. Rahasia Jambi',
+            'destination_latitude' => -1.6000,
+            'destination_longitude' => 103.6100,
+        ])->assertRedirect(route('orders.index'));
+
+        $orders = CustomerOrder::where('user_id', $customer->id)->orderBy('branch_id')->get();
+        $this->assertCount(2, $orders);
+        $this->assertSame($branches->pluck('id')->sort()->values()->all(), $orders->pluck('branch_id')->all());
+        foreach ($orders as $order) {
+            $this->assertSame('15000.00', $order->shipping_fee);
+            $this->assertSame('115000.00', $order->total);
+            $this->assertSame('awaiting_upload', $order->payment()->firstOrFail()->status);
+        }
+        $this->assertDatabaseHas('inventories', [
+            'product_variant_id' => $variant->id,
+            'qty_reserved' => 1,
+        ]);
+        $this->assertDatabaseCount('cart_items', 0);
+        Http::assertSent(fn (HttpRequest $request): bool => str_contains($request->url(), '103.6100000,-1.6000000') &&
+            ! str_contains($request->url(), 'Jl.%20Rahasia')
+        );
+    }
+
+    public function test_delivery_checkout_does_not_create_orders_when_route_estimation_fails(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'router.project-osrm.org/route/v1/driving/*' => Http::response([], 503),
+        ]);
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+            'longitude' => 103.5900,
+            'latitude' => -1.6200,
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock Handil',
+            'payment_account_number' => '1234567890',
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'jambi-boxy-tee',
+            'price' => 100000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-MNS-101',
+            'cost_price' => 50000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 4,
+        ]);
+        $customer = User::create([
+            'name' => 'Pelanggan',
+            'email' => 'failed-route@example.com',
+            'password' => 'password-long',
+            'role' => 'customer',
+        ]);
+        $cart = $customer->cart()->create();
+        $cart->items()->create([
+            'product_variant_id' => $variant->id,
+            'branch_id' => $branch->id,
+            'quantity' => 1,
+        ]);
+
+        $this->actingAs($customer)->from(route('checkout.create'))->post(route('checkout.store'), [
+            'fulfillment_method' => 'delivery',
+            'payment_method' => 'bank_transfer',
+            'recipient_name' => 'Pelanggan',
+            'recipient_phone' => '08123456789',
+            'shipping_address' => 'Jl. Jambi',
+            'destination_latitude' => -1.6000,
+            'destination_longitude' => 103.6100,
+        ])->assertRedirect(route('checkout.create'))->assertSessionHasErrors('shipping_address');
+
+        $this->assertDatabaseCount('orders', 0);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_reserved' => 0,
+        ]);
+        $this->assertDatabaseCount('cart_items', 1);
+    }
+
+    public function test_midtrans_checkout_creates_a_reusable_snap_payment_redirect(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'app.sandbox.midtrans.com/snap/v1/transactions' => Http::response([
+                'token' => 'snap-token-123',
+                'redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-token-123',
+            ], 201),
+        ]);
+        ['customer' => $customer, 'order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+
+        $this->actingAs($customer)
+            ->post(route('orders.midtrans.start', $order))
+            ->assertRedirect('https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-token-123');
+
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'provider' => 'midtrans',
+            'status' => 'pending',
+            'gateway_order_id' => $order->order_number,
+            'gateway_redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/snap-token-123',
+        ]);
+        Http::assertSent(fn (HttpRequest $request): bool => $request->method() === 'POST'
+            && $request->url() === 'https://app.sandbox.midtrans.com/snap/v1/transactions'
+            && $request->data()['transaction_details']['gross_amount'] === 10000
+            && $request->data()['enabled_payments'] === ['qris']);
+    }
+
+    public function test_midtrans_payment_start_requires_gateway_configuration(): void
+    {
+        Http::preventStrayRequests();
+        config(['services.midtrans.server_key' => null]);
+        ['customer' => $customer, 'order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+
+        $this->actingAs($customer)
+            ->from(route('orders.index'))
+            ->post(route('orders.midtrans.start', $order))
+            ->assertRedirect(route('orders.index'))
+            ->assertSessionHas('error', 'Pembayaran otomatis belum siap. Periksa konfigurasi Midtrans dan nominal pesanan.');
+
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'awaiting_upload',
+            'gateway_order_id' => null,
+        ]);
+        Http::assertNothingSent();
+    }
+
+    public function test_midtrans_notification_with_an_invalid_signature_does_not_mark_order_paid(): void
+    {
+        Http::preventStrayRequests();
+        ['order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+        $payment->update([
+            'status' => 'pending',
+            'gateway_order_id' => $order->order_number,
+            'gateway_redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/test',
+        ]);
+
+        $this->postJson(route('midtrans.notification'), [
+            'order_id' => $order->order_number,
+            'status_code' => '200',
+            'gross_amount' => '10000.00',
+            'signature_key' => str_repeat('0', 128),
+        ])->assertUnauthorized();
+
+        $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => 'awaiting_payment']);
+        $this->assertDatabaseHas('payments', ['id' => $payment->id, 'status' => 'pending']);
+        Http::assertNothingSent();
+    }
+
+    public function test_midtrans_notification_marks_payment_paid_only_after_server_status_confirms_settlement(): void
+    {
+        Http::preventStrayRequests();
+        $serverKey = 'SB-Mid-server-test-key';
+        ['order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+        $payment->update([
+            'status' => 'pending',
+            'gateway_order_id' => $order->order_number,
+            'gateway_redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/test',
+        ]);
+        $notification = [
+            'order_id' => $order->order_number,
+            'status_code' => '200',
+            'gross_amount' => '10000.00',
+        ];
+        $notification['signature_key'] = hash(
+            'sha512',
+            $notification['order_id'].$notification['status_code'].$notification['gross_amount'].$serverKey,
+        );
+        Http::fake([
+            'api.sandbox.midtrans.com/v2/'.$order->order_number.'/status' => Http::response([
+                'order_id' => $order->order_number,
+                'gross_amount' => '10000.00',
+                'transaction_id' => 'midtrans-transaction-123',
+                'transaction_status' => 'settlement',
+                'status_code' => '200',
+            ]),
+        ]);
+
+        $this->postJson(route('midtrans.notification'), $notification)->assertOk();
+        $this->postJson(route('midtrans.notification'), $notification)->assertOk();
+
+        $this->assertDatabaseHas('orders', [
+            'id' => $order->id,
+            'status' => 'paid',
+            'reserved_until' => null,
+        ]);
+        $this->assertNotNull($order->fresh()->paid_at);
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'verified',
+            'gateway_transaction_id' => 'midtrans-transaction-123',
+        ]);
+        Http::assertSent(fn (HttpRequest $request): bool => $request->method() === 'GET'
+            && $request->url() === 'https://api.sandbox.midtrans.com/v2/'.$order->order_number.'/status');
+    }
+
+    public function test_midtrans_notification_does_not_trust_a_settlement_claim_without_server_confirmation(): void
+    {
+        Http::preventStrayRequests();
+        $serverKey = 'SB-Mid-server-test-key';
+        ['order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+        $payment->update([
+            'status' => 'pending',
+            'gateway_order_id' => $order->order_number,
+            'gateway_redirect_url' => 'https://app.sandbox.midtrans.com/snap/v2/vtweb/test',
+        ]);
+        $notification = [
+            'order_id' => $order->order_number,
+            'status_code' => '200',
+            'gross_amount' => '10000.00',
+        ];
+        $notification['signature_key'] = hash(
+            'sha512',
+            $notification['order_id'].$notification['status_code'].$notification['gross_amount'].$serverKey,
+        );
+        Http::fake([
+            'api.sandbox.midtrans.com/v2/'.$order->order_number.'/status' => Http::response([
+                'order_id' => $order->order_number,
+                'gross_amount' => '10000.00',
+                'transaction_id' => 'midtrans-transaction-pending',
+                'transaction_status' => 'pending',
+                'status_code' => '201',
+            ]),
+        ]);
+
+        $this->postJson(route('midtrans.notification'), $notification)->assertOk();
+
+        $this->assertDatabaseHas('orders', ['id' => $order->id, 'status' => 'awaiting_payment']);
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'pending',
+            'gateway_transaction_id' => 'midtrans-transaction-pending',
+        ]);
+    }
+
+    public function test_unpaid_midtrans_delivery_order_is_cancelled_after_its_two_hour_reservation(): void
+    {
+        ['order' => $order, 'payment' => $payment] = $this->createMidtransOrder();
+        $order->update(['reserved_until' => now()->subMinute()]);
+        $payment->update(['status' => 'pending']);
+
+        $this->artisan('roomstock:release-expired-reservations')->assertExitCode(0);
+
+        $this->assertDatabaseHas('orders', [
+            'id' => $order->id,
+            'status' => 'cancelled',
+            'reserved_until' => null,
+        ]);
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'expired',
+        ]);
+    }
+
+    public function test_only_owner_can_update_shipping_settings_and_branch_coordinates(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'shipping-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->patch(route('admin.shipping.update'), [
+                'base_fee' => 12000,
+                'included_distance_km' => 4,
+                'per_kilometer_fee' => 3000,
+                'additional_fee' => 500,
+            ])->assertRedirect();
+        $this->patch(route('admin.branches.location.update', $branch), [
+            'latitude' => -1.6200,
+            'longitude' => 103.5900,
+        ])->assertRedirect();
+
+        $this->assertDatabaseHas('shipping_settings', [
+            'id' => 1,
+            'base_fee' => 12000,
+            'included_distance_km' => 4,
+            'per_kilometer_fee' => 3000,
+            'additional_fee' => 500,
+        ]);
+        $this->assertDatabaseHas('branches', [
+            'id' => $branch->id,
+            'latitude' => -1.6200,
+            'longitude' => 103.5900,
+        ]);
+
+        $staff = User::create([
+            'name' => 'Admin Handil',
+            'email' => 'shipping-staff@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => $branch->id,
+        ]);
+        $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
+            ->patch(route('admin.shipping.update'), [
+                'base_fee' => 1,
+                'included_distance_km' => 1,
+                'per_kilometer_fee' => 1,
+                'additional_fee' => 1,
+            ])->assertForbidden();
+        $this->patch(route('admin.branches.location.update', $branch), [
+            'latitude' => -1.6000,
+            'longitude' => 103.6000,
+        ])->assertForbidden();
+    }
+
+    public function test_unpaid_pickup_reservations_expire_after_24_hours_without_cancelling_paid_or_review_orders(): void
+    {
+        Storage::fake('local');
+        $this->travelTo(now()->startOfSecond());
+        $branch = Branch::create([
+            'code' => 'HANDIL',
+            'name' => 'Handil',
+            'address' => 'Jambi',
+            'payment_bank_name' => 'Bank Jambi',
+            'payment_account_name' => 'Roomstock Handil',
+            'payment_account_number' => '1234567890',
+        ]);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Jambi Boxy Tee',
+            'slug' => 'jambi-boxy-tee',
+            'price' => 100000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-MNS-101',
+            'cost_price' => 50000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 5,
+        ]);
+        $customer = User::create([
+            'name' => 'Pelanggan',
+            'email' => 'pickup-expiry@example.com',
+            'password' => 'password-long',
+            'role' => 'customer',
+        ]);
+        $cart = $customer->cart()->create();
+        $addItem = static function () use ($cart, $variant, $branch): void {
+            $cart->items()->create([
+                'product_variant_id' => $variant->id,
+                'branch_id' => $branch->id,
+                'quantity' => 1,
+            ]);
+        };
+        $checkout = function (string $paymentMethod) use ($customer): void {
+            $this->actingAs($customer)->post(route('checkout.store'), [
+                'fulfillment_method' => 'pickup',
+                'payment_method' => $paymentMethod,
+                'recipient_name' => 'Pelanggan',
+                'recipient_phone' => '08123456789',
+            ])->assertRedirect(route('orders.index'));
+        };
+
+        $addItem();
+        $checkout('cash');
+        $unpaidOrder = CustomerOrder::where('user_id', $customer->id)->latest('id')->firstOrFail();
+        $this->assertSame(now()->copy()->addHours(24)->timestamp, $unpaidOrder->reserved_until->timestamp);
+
+        $addItem();
+        $checkout('cash');
+        $paidOrder = CustomerOrder::where('user_id', $customer->id)->latest('id')->firstOrFail();
+        $paidOrder->update(['status' => 'paid', 'paid_at' => now(), 'reserved_until' => null]);
+        $paidOrder->payment()->update(['status' => 'verified', 'verified_at' => now()]);
+
+        $addItem();
+        $checkout('bank_transfer');
+        $reviewOrder = CustomerOrder::where('user_id', $customer->id)->latest('id')->firstOrFail();
+        $reviewOrder->payment()->update(['provider' => 'manual']);
+        $this->post(route('orders.proof', $reviewOrder), [
+            'proof' => UploadedFile::fake()->createWithContent(
+                'transfer-proof.png',
+                base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+            ),
+        ])->assertRedirect();
+        $this->assertDatabaseHas('orders', ['id' => $reviewOrder->id, 'status' => 'payment_review']);
+
+        $this->travel(25)->hours();
+        $this->artisan('roomstock:release-expired-reservations')->assertExitCode(0);
+
+        $this->assertDatabaseHas('orders', [
+            'id' => $unpaidOrder->id,
+            'status' => 'cancelled',
+            'reserved_until' => null,
+        ]);
+        $this->assertDatabaseHas('payments', ['order_id' => $unpaidOrder->id, 'status' => 'expired']);
+        $this->assertDatabaseHas('orders', ['id' => $paidOrder->id, 'status' => 'paid']);
+        $this->assertDatabaseHas('payments', ['order_id' => $paidOrder->id, 'status' => 'verified']);
+        $this->assertDatabaseHas('orders', ['id' => $reviewOrder->id, 'status' => 'payment_review']);
+        $this->assertDatabaseHas('payments', ['order_id' => $reviewOrder->id, 'status' => 'under_review']);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_reserved' => 2,
+        ]);
+    }
+
+    public function test_roomstock_seeder_creates_the_fashion_catalog_and_store_locations(): void
+    {
+        $this->seed();
+
+        $response = $this->get(route('store.home'));
+
+        $response->assertOk()
+            ->assertSee('Toko fashion sehari-hari')
+            ->assertSee(asset('images/roomstock-logo.png'), false)
+            ->assertSee('Jambi Heritage Boxy Tee 240gsm')
+            ->assertSee('Olahraga')
+            ->assertDontSee('Portal staf')
+            ->assertDontSee('CURATED STREETWEAR')
+            ->assertDontSee('Roomstock Women')
+            ->assertDontSee('Roomstock Active')
+            ->assertDontSee('Furniture &amp; Home Living');
+        $this->get(route('login'))
+            ->assertOk()
+            ->assertDontSee(route('admin.login'), false);
+        $this->get(route('admin.login'))->assertOk()->assertSee('verifikasi ke email');
+        $this->get(route('store.about'))->assertOk()->assertSee('118K+');
+        $this->get(route('store.product', 'jambi-heritage-boxy-tee-240gsm'))
+            ->assertOk()
+            ->assertSee(asset('images/products/product-boxy-tee.jpg'), false)
+            ->assertDontSee('RS-MNS-011-L');
+        $this->assertDatabaseCount('products', 8);
+        $this->assertDatabaseHas('categories', ['name' => 'Pria', 'slug' => 'pria', 'is_active' => true]);
+        $this->assertDatabaseHas('branches', [
+            'code' => 'HANDIL',
+            'address' => 'Jl. Sumatera No. 7b, RT. 10, Kel. Kebun Handil, Kec. Jelutung, Kota Jambi 36137',
+        ]);
+    }
+
+    public function test_staff_can_add_product_color_variant_for_customer_selection(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Roomstock Tee',
+            'slug' => 'roomstock-tee-variants',
+            'price' => 169000,
+        ]);
+        ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-TEE-BLUE-M',
+            'size' => 'M',
+            'color' => 'Biru',
+            'cost_price' => 90000,
+        ]);
+        $staff = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'variant-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
+            ->post(route('admin.products.variants.store', $product), [
+                'sku' => 'RS-TEE-RED-M',
+                'size' => 'M',
+                'color' => 'Merah',
+                'cost_price' => 90000,
+            ])
+            ->assertRedirect();
+
+        $redVariant = ProductVariant::where('sku', 'RS-TEE-RED-M')->firstOrFail();
+        $this->assertDatabaseHas('product_variants', [
+            'id' => $redVariant->id,
+            'product_id' => $product->id,
+            'size' => 'M',
+            'color' => 'Merah',
+            'is_active' => true,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $branch->id,
+            'product_variant_id' => $redVariant->id,
+            'qty_on_hand' => 0,
+        ]);
+
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'variant-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $this->actingAs($customer)->get(route('store.product', $product->slug))
+            ->assertOk()
+            ->assertSee('Pilih ukuran')
+            ->assertSee('Pilih warna')
+            ->assertSee('Biru')
+            ->assertSee('Merah');
+    }
+
+    public function test_customer_cart_only_offers_branches_with_available_stock(): void
+    {
+        $soldOutBranch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $availableBranch = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Roomstock Tee',
+            'slug' => 'roomstock-tee-cart-stock',
+            'price' => 169000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-TEE-STOCK-M',
+            'size' => 'M',
+            'cost_price' => 90000,
+        ]);
+        Inventory::create([
+            'branch_id' => $soldOutBranch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 0,
+        ]);
+        Inventory::create([
+            'branch_id' => $availableBranch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 3,
+        ]);
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'cart-stock-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $customer->cart()->create()->items()->create([
+            'product_variant_id' => $variant->id,
+            'branch_id' => $soldOutBranch->id,
+            'quantity' => 1,
+        ]);
+
+        $this->actingAs($customer)->get(route('cart.index'))
+            ->assertOk()
+            ->assertSee('Pilih toko tersedia')
+            ->assertSee('Handil — stok habis')
+            ->assertSee('Arizona')
+            ->assertSee('data-cart-auto-update', false)
+            ->assertDontSee('Perbarui');
+    }
+
+    public function test_success_notifications_render_as_dismissible_toasts(): void
+    {
+        $this->withSession(['success' => 'Perubahan berhasil disimpan.'])
+            ->get(route('store.home'))
+            ->assertOk()
+            ->assertSee('class="notice notice-success toast"', false)
+            ->assertSee('data-auto-dismiss', false)
+            ->assertSee('Perubahan berhasil disimpan.');
+    }
+
+    public function test_customer_navigation_shows_account_tools_instead_of_guest_actions(): void
+    {
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'member@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->actingAs($customer)->get(route('store.home'))
+            ->assertOk()
+            ->assertSee('Favorit')
+            ->assertSee('Keranjang')
+            ->assertSee('Pesanan')
+            ->assertSee('Akun saya')
+            ->assertDontSee('Gabung');
+    }
+
+    public function test_catalog_filters_by_category_and_available_branch_stock(): void
+    {
+        $this->seed();
+        $handil = Branch::where('code', 'HANDIL')->firstOrFail();
+        $sneakers = Product::where('slug', 'urban-runner-velocity-sneakers')->firstOrFail();
+        Inventory::where('branch_id', $handil->id)
+            ->whereIn('product_variant_id', $sneakers->variants()->select('id'))
+            ->update(['qty_on_hand' => 0]);
+
+        $response = $this->get(route('store.catalog', [
+            'category' => 'olahraga',
+            'branch' => $handil->id,
+            'sort' => 'stock-desc',
+        ]));
+
+        $response->assertOk()
+            ->assertSee('Dry-Fit Training Performance Tee')
+            ->assertDontSee('Urban Runner Velocity Sneakers')
+            ->assertDontSee('Jelutung Heavyweight Work Jacket');
+    }
+
+    /**
+     * @return array{customer: User, order: CustomerOrder, payment: Payment}
+     */
+    private function createMidtransOrder(): array
+    {
+        $branch = Branch::create([
+            'code' => 'MIDTRANS',
+            'name' => 'Midtrans Test Branch',
+            'address' => 'Jambi',
+        ]);
+        $customer = User::create([
+            'name' => 'Midtrans Test Customer',
+            'email' => 'midtrans-customer@example.com',
+            'password' => 'password-long',
+            'role' => 'customer',
+        ]);
+        $order = CustomerOrder::create([
+            'order_number' => 'RS-MIDTRANS-TEST-1',
+            'user_id' => $customer->id,
+            'branch_id' => $branch->id,
+            'status' => 'awaiting_payment',
+            'fulfillment_method' => 'delivery',
+            'recipient_name' => 'Midtrans Test Customer',
+            'recipient_phone' => '08123456789',
+            'shipping_address' => 'Alamat uji Jambi',
+            'subtotal' => 10000,
+            'shipping_fee' => 0,
+            'discount_amount' => 0,
+            'total' => 10000,
+            'reserved_until' => now()->addHours(2),
+        ]);
+        $payment = Payment::create([
+            'order_id' => $order->id,
+            'method' => 'qris',
+            'provider' => 'midtrans',
+            'amount' => 10000,
+            'status' => 'awaiting_upload',
+        ]);
+
+        return compact('customer', 'order', 'payment');
+    }
+}

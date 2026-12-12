@@ -1,0 +1,16 @@
+@extends('layouts.app')
+@section('title', 'Daftar pelanggan')
+@section('content')
+<div class="auth-wrap"><div class="auth-card">
+    <span class="eyebrow">Gaya sehari-hari dimulai di sini</span><h1>Buat akun Roomstock</h1><p class="muted">Buat akun untuk menyimpan favorit, checkout lebih mudah, dan memantau pesanan.</p>
+    <form method="post" action="{{ route('register.submit') }}">@csrf
+        <label class="field"><span>Nama lengkap</span><input name="name" value="{{ old('name') }}" autocomplete="name" required></label>
+        <label class="field"><span>Email</span><input type="email" name="email" value="{{ old('email') }}" autocomplete="email" required></label>
+        <label class="field"><span>Nomor telepon (opsional)</span><input name="phone" value="{{ old('phone') }}" autocomplete="tel"></label>
+        <label class="field"><span>Kata sandi (minimal 8 karakter)</span><input type="password" name="password" autocomplete="new-password" required></label>
+        <label class="field"><span>Ulangi kata sandi</span><input type="password" name="password_confirmation" autocomplete="new-password" required></label>
+        <button class="button" type="submit" style="width:100%">Buat akun →</button>
+    </form>
+    <p class="auth-switch">Sudah terdaftar? <a href="{{ route('login') }}">Masuk</a></p>
+</div></div>
+@endsection
