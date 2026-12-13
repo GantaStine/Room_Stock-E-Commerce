@@ -23,8 +23,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        // Akses lewat ngrok (HTTPS): paksa semua URL aset/route memakai https agar CSS tidak diblokir.
-        if (! app()->runningInConsole() && str_contains(request()->getHost(), 'ngrok')) {
+        if (! app()->runningInConsole() && (
+            app()->isProduction() || str_contains(request()->getHost(), 'ngrok')
+        )) {
             URL::forceScheme('https');
         }
 

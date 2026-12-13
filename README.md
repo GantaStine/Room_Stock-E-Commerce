@@ -59,6 +59,18 @@ Untuk kurir, pelanggan perlu mengizinkan lokasi pada browser atau mencari alamat
 
 Jangan gunakan akun staf atau konfigurasi mail pengembangan di produksi.
 
+## Demo sementara di Render Free
+
+Repository menyediakan `Dockerfile` dan `render.yaml` untuk membuat demo Laravel di Render. Blueprint membuat web service Docker dan database PostgreSQL gratis; konfigurasi aplikasi demo menggunakan PostgreSQL, bukan database MySQL lokal.
+
+1. Pastikan perubahan deployment sudah di-commit dan di-push ke branch `main` di GitHub. Jangan commit `.env` atau kredensial.
+2. Di Render, pilih **New > Blueprint**, hubungkan repository ini, lalu pilih `render.yaml`.
+3. Saat diminta, isi `APP_KEY` dengan hasil `php artisan key:generate --show` dari terminal lokal. Masukkan email dan kata sandi Owner demo yang kuat, serta API key Resend dan alamat pengirim yang diizinkan Resend untuk OTP admin. Render Free memblokir SMTP keluar pada port 25/465/587; jangan isi Gmail SMTP. Jangan membagikan nilai-nilai rahasia ini di chat atau menyimpannya di Git.
+4. Buat resource yang diminta Blueprint dan tunggu deploy selesai. Buka URL web service Render; konfigurasi mengambil URL HTTPS dari Render secara otomatis. Seeder menambahkan katalog contoh dan akun Owner demo.
+5. Untuk menguji Midtrans, tambahkan **Sandbox** Server Key dan Signature Secret Key di Environment service Render, pastikan `MIDTRANS_IS_PRODUCTION=false`, dan daftarkan notifikasi sandbox ke `https://<domain-render>/midtrans/notifications`. Jangan masukkan kredensial Production.
+
+**Demo ini bukan hosting produksi dan jangan digunakan untuk menerima pesanan atau pembayaran sungguhan.** Render Free menidurkan web service yang tidak menerima trafik dan service dapat memerlukan sekitar satu menit untuk bangun. Database PostgreSQL Free hanya tersedia selama 30 hari. Disk aplikasi bersifat sementara, sehingga unggahan seperti bukti pembayaran atau QRIS dapat hilang saat restart/deploy. Cron Render berbayar; pelepasan reservasi pesanan kedaluwarsa tidak berjalan otomatis di paket gratis. Email OTP demo memakai Resend melalui HTTPS API; SMTP keluar di Render Free diblokir. Jangan menyimpan data pelanggan atau data operasional nyata di demo ini. Untuk produksi, pindah ke paket/hosting dengan database dan penyimpanan persisten serta cron.
+
 ## Gambar katalog
 
 Foto seed pada `public/images/products` dan `public/images/categories` adalah foto fashion nyata yang diunduh dari Unsplash untuk menggantikan ilustrasi wireframe. Foto-foto tersebut adalah gambar contoh, bukan foto inventaris Roomstock. Tinjau kecocokan produk dan lisensi Unsplash sebelum produksi, lalu ganti dengan foto produk milik toko bila tersedia. Lisensi: [Unsplash License](https://unsplash.com/license).
