@@ -39,8 +39,13 @@ return [
         'url' => env('OSRM_ROUTER_URL', 'https://router.project-osrm.org'),
     ],
 
+    'nominatim' => [
+        'url' => env('NOMINATIM_URL', 'https://nominatim.openstreetmap.org'),
+    ],
+
     'midtrans' => [
         'server_key' => env('MIDTRANS_SERVER_KEY'),
+        'signature_secret_key' => env('MIDTRANS_SIGNATURE_SECRET_KEY'),
         'is_production' => env('MIDTRANS_IS_PRODUCTION', false),
     ],
 

@@ -33,26 +33,23 @@
                 @if($activeVariants->isNotEmpty())
                     <form method="post" action="{{ route('cart.add') }}" class="product-purchase-form">
                         @csrf
-                        <label class="field" id="product-variant-fallback">
-                            <span>Pilih ukuran / warna</span>
-                            <select name="variant_id" id="product-variant" required>
-                                @foreach($activeVariants as $variant)
-                                    @php
-                                        $availableBranchIds = $variant->inventories
-                                            ->filter(fn ($inventory) => $inventory->qty_available > 0 && $inventory->branch?->is_active)
-                                            ->pluck('branch_id')
-                                            ->implode(',');
-                                    @endphp
-                                    <option
-                                        value="{{ $variant->id }}"
-                                        data-size="{{ $variant->size ?: 'All Size' }}"
-                                        data-color="{{ $variant->color ?: 'Tanpa warna' }}"
-                                        data-available-branches="{{ $availableBranchIds }}"
-                                    >{{ $variant->size ?: 'All Size' }}{{ $variant->color ? ' · '.$variant->color : '' }}</option>
-                                @endforeach
-                            </select>
-                        </label>
-                        <div id="product-variant-choices" hidden>
+                        <select name="variant_id" id="product-variant" aria-label="Varian produk" required hidden>
+                            @foreach($activeVariants as $variant)
+                                @php
+                                    $availableBranchIds = $variant->inventories
+                                        ->filter(fn ($inventory) => $inventory->qty_available > 0 && $inventory->branch?->is_active)
+                                        ->pluck('branch_id')
+                                        ->implode(',');
+                                @endphp
+                                <option
+                                    value="{{ $variant->id }}"
+                                    data-size="{{ $variant->size ?: 'All Size' }}"
+                                    data-color="{{ $variant->color ?: 'Tanpa warna' }}"
+                                    data-available-branches="{{ $availableBranchIds }}"
+                                >{{ $variant->size ?: 'All Size' }}{{ $variant->color ? ' · '.$variant->color : '' }}</option>
+                            @endforeach
+                        </select>
+                        <div class="product-variant-choices">
                             @if($hasSizeOptions)
                                 <label class="field">
                                     <span>Pilih ukuran</span>
@@ -106,14 +103,12 @@
 </div>
 <script>
 const productVariantSelect=document.getElementById('product-variant');
-const productVariantFallback=document.getElementById('product-variant-fallback');
-const productVariantChoices=document.getElementById('product-variant-choices');
 const productSizeSelect=document.getElementById('product-size');
 const productColorSelect=document.getElementById('product-color');
 const productBranchSelect=document.getElementById('product-branch');
 const stockMessage=document.getElementById('product-stock-message');
 const addToCartButton=document.getElementById('add-to-cart-button');
-if(productVariantSelect&&productVariantFallback&&productVariantChoices&&productBranchSelect&&stockMessage&&addToCartButton){
+if(productVariantSelect&&productBranchSelect&&stockMessage&&addToCartButton){
     const variants=[...productVariantSelect.options];
 
     function syncProductBranches(){
@@ -164,11 +159,8 @@ if(productVariantSelect&&productVariantFallback&&productVariantChoices&&productB
         stockMessage.textContent=firstAvailable?'Pilih toko untuk memeriksa stok yang tersedia.':'Varian ini sedang tidak tersedia di toko mana pun.';
     }
 
-    productVariantFallback.hidden=true;
-    productVariantChoices.hidden=false;
     productSizeSelect?.addEventListener('change',syncProductBranches);
     productColorSelect?.addEventListener('change',syncProductBranches);
-    productVariantSelect.addEventListener('change',syncProductBranches);
     syncProductBranches();
 }
 </script>

@@ -13,7 +13,8 @@ class MidtransSnapService
 {
     public function isConfigured(): bool
     {
-        return filled(config('services.midtrans.server_key'));
+        return filled(config('services.midtrans.server_key'))
+            && filled(config('services.midtrans.signature_secret_key'));
     }
 
     public function createPaymentRedirect(Payment $payment, CustomerOrder $order): string
@@ -37,7 +38,7 @@ class MidtransSnapService
                 'order_id' => $order->order_number,
                 'gross_amount' => $grossAmount,
             ],
-            'enabled_payments' => [$payment->method === 'qris' ? 'qris' : 'bank_transfer'],
+            'enabled_payments' => [$payment->method === 'qris' ? 'gopay' : 'bank_transfer'],
             'expiry' => [
                 'start_time' => now()->format('Y-m-d H:i:s O'),
                 'unit' => 'minutes',
@@ -128,18 +129,18 @@ class MidtransSnapService
      */
     public function hasValidNotificationSignature(array $notification): bool
     {
-        $serverKey = (string) config('services.midtrans.server_key');
+        $signatureSecretKey = (string) config('services.midtrans.signature_secret_key');
         $orderId = $notification['order_id'] ?? null;
         $statusCode = $notification['status_code'] ?? null;
         $grossAmount = $notification['gross_amount'] ?? null;
         $signature = $notification['signature_key'] ?? null;
 
-        if ($serverKey === '' || ! is_string($orderId) || ! is_string($statusCode) ||
+        if ($signatureSecretKey === '' || ! is_string($orderId) || ! is_string($statusCode) ||
             ! is_string($grossAmount) || ! is_string($signature)) {
             return false;
         }
 
-        $expectedSignature = hash('sha512', $orderId.$statusCode.$grossAmount.$serverKey);
+        $expectedSignature = hash('sha512', $orderId.$statusCode.$grossAmount.$signatureSecretKey);
 
         return hash_equals($expectedSignature, $signature);
     }

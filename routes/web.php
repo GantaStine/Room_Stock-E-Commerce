@@ -33,6 +33,12 @@ Route::middleware(['auth', 'customer'])->group(function (): void {
     Route::delete('/keranjang', [CartController::class, 'clear'])->name('cart.clear');
     Route::get('/checkout', [CheckoutController::class, 'create'])->name('checkout.create');
     Route::get('/checkout/ongkir', [CheckoutController::class, 'estimateShipping'])->middleware('throttle:10,1')->name('checkout.shipping-estimate');
+    Route::post('/checkout/lokasi/alamat', [CheckoutController::class, 'locateShippingAddress'])
+        ->middleware('throttle:6,1')
+        ->name('checkout.shipping-location.address');
+    Route::post('/checkout/lokasi/perangkat', [CheckoutController::class, 'locateShippingDevice'])
+        ->middleware('throttle:6,1')
+        ->name('checkout.shipping-location.device');
     Route::post('/checkout', [CheckoutController::class, 'store'])->name('checkout.store');
     Route::get('/pesanan', [StorefrontController::class, 'orders'])->name('orders.index');
     Route::get('/akun', [StorefrontController::class, 'profile'])->name('profile.edit');
@@ -52,10 +58,10 @@ Route::middleware(['auth', 'customer'])->group(function (): void {
 
 Route::prefix('admin')->name('admin.')->group(function (): void {
     Route::get('/masuk', [AdminAuthController::class, 'form'])->name('login');
-    Route::post('/otp/kirim', [AdminAuthController::class, 'requestOtp'])->middleware('guest')->name('otp.request');
-    Route::post('/otp/kirim-ulang', [AdminAuthController::class, 'resendOtp'])->middleware('guest')->name('otp.resend');
-    Route::post('/otp/verifikasi', [AdminAuthController::class, 'verifyOtp'])->middleware('guest')->name('otp.verify');
-    Route::post('/otp/batal', [AdminAuthController::class, 'cancelOtp'])->middleware('guest')->name('otp.cancel');
+    Route::post('/otp/kirim', [AdminAuthController::class, 'requestOtp'])->name('otp.request');
+    Route::post('/otp/kirim-ulang', [AdminAuthController::class, 'resendOtp'])->name('otp.resend');
+    Route::post('/otp/verifikasi', [AdminAuthController::class, 'verifyOtp'])->name('otp.verify');
+    Route::post('/otp/batal', [AdminAuthController::class, 'cancelOtp'])->name('otp.cancel');
     Route::post('/keluar', [AdminAuthController::class, 'logout'])->middleware('auth')->name('logout');
 
     Route::middleware(['auth', 'staff'])->group(function (): void {

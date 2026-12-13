@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\AddressGeocodingUnavailableException;
+use App\Exceptions\DeliveryRadiusExceededException;
 use App\Exceptions\RouteDistanceUnavailableException;
 use App\Models\Branch;
 use App\Models\Cart;
@@ -11,6 +13,8 @@ use App\Models\Payment;
 use App\Models\ShippingSetting;
 use App\Models\StockMovement;
 use App\Models\Voucher;
+use App\Rules\IndonesianMobileNumber;
+use App\Services\AddressGeocodingService;
 use App\Services\RouteDistanceService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -34,12 +38,50 @@ class CheckoutController extends Controller
                 ->with('error', 'Pilih toko aktif untuk setiap produk sebelum checkout.');
         }
 
+        $branches = $cart->items->pluck('branch')->unique('id')->sortBy('name')->values();
+        $manualBankTransferReady = $branches->every(fn (Branch $branch): bool => filled($branch->payment_bank_name)
+            && filled($branch->payment_account_name)
+            && filled($branch->payment_account_number));
+        $manualQrisReady = $branches->every(fn (Branch $branch): bool => filled($branch->qris_image_path));
+
         return view('customer.checkout', [
             'cart' => $cart,
-            'branches' => $cart->items->pluck('branch')->unique('id')->sortBy('name')->values(),
-            'shippingSettings' => ShippingSetting::current(),
-            'midtransReady' => filled(config('services.midtrans.server_key')),
+            'branches' => $branches,
+            'midtransReady' => filled(config('services.midtrans.server_key'))
+                && filled(config('services.midtrans.signature_secret_key')),
+            'manualBankTransferReady' => $manualBankTransferReady,
+            'manualQrisReady' => $manualQrisReady,
         ]);
+    }
+
+    public function locateShippingAddress(Request $request, AddressGeocodingService $addressGeocodingService): JsonResponse
+    {
+        $data = $request->validate([
+            'address' => ['required', 'string', 'min:4', 'max:1000'],
+        ]);
+
+        try {
+            return response()->json($addressGeocodingService->geocode($data['address']));
+        } catch (AddressGeocodingUnavailableException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
+        }
+    }
+
+    public function locateShippingDevice(Request $request, AddressGeocodingService $addressGeocodingService): JsonResponse
+    {
+        $data = $request->validate([
+            'latitude' => ['required', 'numeric', 'between:-90,90'],
+            'longitude' => ['required', 'numeric', 'between:-180,180'],
+        ]);
+
+        try {
+            return response()->json($addressGeocodingService->reverse(
+                (float) $data['latitude'],
+                (float) $data['longitude'],
+            ));
+        } catch (AddressGeocodingUnavailableException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
+        }
     }
 
     public function estimateShipping(Request $request, RouteDistanceService $routeDistanceService): JsonResponse
@@ -61,6 +103,8 @@ class CheckoutController extends Controller
                 (float) $data['longitude'],
                 $routeDistanceService,
             );
+        } catch (DeliveryRadiusExceededException $exception) {
+            return response()->json(['message' => $exception->getMessage()], 422);
         } catch (RouteDistanceUnavailableException $exception) {
             return response()->json([
                 'message' => 'Ongkir belum dapat dihitung. Pastikan koordinat setiap toko sudah diatur dan coba lagi.',
@@ -83,7 +127,7 @@ class CheckoutController extends Controller
             'fulfillment_method' => ['required', 'in:delivery,pickup'],
             'payment_method' => ['required', 'in:bank_transfer,qris,cash'],
             'recipient_name' => ['required', 'string', 'max:120'],
-            'recipient_phone' => ['required', 'string', 'max:30'],
+            'recipient_phone' => ['required', 'string', new IndonesianMobileNumber],
             'shipping_address' => ['required_if:fulfillment_method,delivery', 'nullable', 'string', 'max:1000'],
             'destination_latitude' => ['nullable', 'numeric', 'between:-90,90'],
             'destination_longitude' => ['nullable', 'numeric', 'between:-180,180'],
@@ -94,11 +138,6 @@ class CheckoutController extends Controller
                 'payment_method' => 'Pembayaran tunai hanya tersedia untuk pesanan ambil di toko.',
             ]);
         }
-        if ($data['payment_method'] !== 'cash' && ! filled(config('services.midtrans.server_key'))) {
-            throw ValidationException::withMessages([
-                'payment_method' => 'Pembayaran QRIS dan transfer otomatis belum tersedia. Owner perlu mengatur Midtrans terlebih dahulu.',
-            ]);
-        }
         if ($data['fulfillment_method'] === 'delivery' &&
             (! array_key_exists('destination_latitude', $data) || ! array_key_exists('destination_longitude', $data))) {
             throw ValidationException::withMessages([
@@ -106,6 +145,8 @@ class CheckoutController extends Controller
             ]);
         }
 
+        $midtransReady = filled(config('services.midtrans.server_key'))
+            && filled(config('services.midtrans.signature_secret_key'));
         $cart = $request->user()->cart()->with('items.variant.product.category', 'items.branch')->firstOrFail();
         if ($cart->items->isEmpty()) {
             throw ValidationException::withMessages(['cart' => 'Keranjang masih kosong.']);
@@ -123,6 +164,10 @@ class CheckoutController extends Controller
                     (float) $data['destination_longitude'],
                     $routeDistanceService,
                 );
+            } catch (DeliveryRadiusExceededException $exception) {
+                throw ValidationException::withMessages([
+                    'shipping_address' => $exception->getMessage(),
+                ]);
             } catch (RouteDistanceUnavailableException $exception) {
                 throw ValidationException::withMessages([
                     'shipping_address' => 'Ongkir belum dapat dihitung. Pastikan koordinat setiap toko sudah diatur dan coba lagi.',
@@ -130,7 +175,7 @@ class CheckoutController extends Controller
             }
         }
 
-        $orders = DB::transaction(function () use ($cart, $data, $request, $shippingQuotes): array {
+        $orders = DB::transaction(function () use ($cart, $data, $request, $shippingQuotes, $midtransReady): array {
             $lockedCart = Cart::whereKey($cart->id)->lockForUpdate()->firstOrFail();
             $items = $lockedCart->items()
                 ->with('variant.product.category', 'branch')
@@ -163,12 +208,17 @@ class CheckoutController extends Controller
 
             foreach ($branches as $branch) {
                 $paymentMethodIsAvailable = match ($data['payment_method']) {
-                    'bank_transfer', 'qris' => filled(config('services.midtrans.server_key')),
+                    'bank_transfer' => $midtransReady || (
+                        filled($branch->payment_bank_name)
+                        && filled($branch->payment_account_name)
+                        && filled($branch->payment_account_number)
+                    ),
+                    'qris' => $midtransReady || filled($branch->qris_image_path),
                     'cash' => $data['fulfillment_method'] === 'pickup',
                 };
                 if (! $paymentMethodIsAvailable) {
                     throw ValidationException::withMessages([
-                        'payment_method' => 'Metode pembayaran tersebut harus tersedia di semua toko pemenuhan.',
+                        'payment_method' => 'Instruksi pembayaran tersebut belum tersedia di semua toko pemenuhan.',
                     ]);
                 }
             }
@@ -291,9 +341,21 @@ class CheckoutController extends Controller
                 Payment::create([
                     'order_id' => $order->id,
                     'method' => $data['payment_method'],
-                    'provider' => $data['payment_method'] === 'cash' ? 'manual' : 'midtrans',
+                    'provider' => $data['payment_method'] === 'cash' || ! $midtransReady ? 'manual' : 'midtrans',
                     'amount' => $order->total,
                     'status' => $data['payment_method'] === 'cash' ? 'awaiting_cash' : 'awaiting_upload',
+                    'destination_bank_name' => ! $midtransReady && $data['payment_method'] === 'bank_transfer'
+                        ? $branch->payment_bank_name
+                        : null,
+                    'destination_account_name' => ! $midtransReady && $data['payment_method'] === 'bank_transfer'
+                        ? $branch->payment_account_name
+                        : null,
+                    'destination_account_number' => ! $midtransReady && $data['payment_method'] === 'bank_transfer'
+                        ? $branch->payment_account_number
+                        : null,
+                    'destination_qris_image_path' => ! $midtransReady && $data['payment_method'] === 'qris'
+                        ? $branch->qris_image_path
+                        : null,
                 ]);
                 $createdOrders[] = $order;
             }

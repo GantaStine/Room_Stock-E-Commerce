@@ -52,9 +52,9 @@
 @if($page === 'orders')
 <section class="admin-section" id="pesanan">
     <h2>Pesanan terbaru & verifikasi pembayaran</h2>
-    <div class="table-wrap"><table><thead><tr><th>Pesanan</th><th>Pelanggan</th><th>Cabang</th><th>Total</th><th>Status</th><th>Pembayaran / tindakan</th></tr></thead><tbody>
+    <div class="table-wrap"><table><thead><tr><th>Pesanan</th><th>Produk & SKU</th><th>Pelanggan</th><th>Cabang</th><th>Total</th><th>Status</th><th>Pembayaran / tindakan</th></tr></thead><tbody>
     @forelse($orders as $order)
-        <tr><td><strong>{{ $order->order_number }}</strong><br><span class="muted">{{ $order->created_at->format('d M Y H:i') }}</span></td><td>{{ $order->user->name }}<br><span class="muted">{{ $order->user->email }}</span></td><td>{{ $order->branch->name }}</td><td>Rp {{ number_format((float)$order->total,0,',','.') }}</td><td><span class="badge">{{ str_replace('_',' ',$order->status) }}</span></td><td>
+        <tr><td><strong>{{ $order->order_number }}</strong><br><span class="muted">{{ $order->created_at->format('d M Y H:i') }}</span></td><td><div class="admin-order-items">@forelse($order->items as $item)<div class="admin-order-item"><strong>{{ $item->product_name }}</strong><span class="muted">{{ $item->sku }}@if($item->size) · {{ $item->size }}@endif @if($item->color) · {{ $item->color }}@endif · {{ $item->quantity }} pcs</span></div>@empty<span class="muted">Detail produk tidak tersedia.</span>@endforelse</div></td><td>{{ $order->user->name }}<br><span class="muted">{{ $order->user->email }}</span></td><td>{{ $order->branch->name }}</td><td>Rp {{ number_format((float)$order->total,0,',','.') }}</td><td><span class="badge">{{ str_replace('_',' ',$order->status) }}</span></td><td>
             @if($order->payment?->status === 'under_review')
                 <div class="table-actions"><a class="button button-light button-small" target="_blank" href="{{ route('admin.payments.proof',$order->payment) }}">Lihat bukti</a><form method="post" action="{{ route('admin.payments.verify',$order->payment) }}">@csrf<button class="button button-small">Verifikasi</button></form><form method="post" action="{{ route('admin.payments.reject',$order->payment) }}">@csrf<button class="button button-danger button-small">Tolak</button></form></div>
             @elseif($order->payment?->status === 'awaiting_cash' && $order->payment?->method === 'cash' && $order->fulfillment_method === 'pickup')
@@ -69,61 +69,146 @@
                 <span class="muted">{{ $order->payment?->status ?? '—' }}</span>
             @endif
         </td></tr>
-    @empty<tr><td colspan="6">Belum ada pesanan.</td></tr>@endforelse
+    @empty<tr><td colspan="7">Belum ada pesanan.</td></tr>@endforelse
     </tbody></table></div>
 </section>
 @endif
 
 @if($page === 'products')
 <section class="admin-section" id="produk">
-    <h2>Produk & SKU</h2>
-    <div class="split">
-        <form class="form-card" method="post" action="{{ route('admin.products.store') }}" enctype="multipart/form-data">@csrf<h3>Tambah produk</h3>
-            <label class="field"><span>Nama produk</span><input name="name" required></label>
-            <div class="form-grid"><label class="field"><span>Kategori</span><select name="category_id" required>@foreach($categories as $category)<option value="{{ $category->id }}">{{ $category->name }}</option>@endforeach</select></label><label class="field"><span>Merek</span><input name="brand"></label></div>
-            <div class="form-grid"><label class="field"><span>Harga jual (Rp)</span><input name="price" type="number" min="0" step="1000" required></label><label class="field"><span>Harga pokok / SKU (Rp)</span><input name="cost_price" type="number" min="0" step="1000" required></label></div>
-            <label class="field"><span>SKU unik</span><input name="sku" required></label>
-            <div class="form-grid"><label class="field"><span>Ukuran / tipe</span><input name="size"></label><label class="field"><span>Warna</span><input name="color"></label></div>
-            <label class="field"><span>Deskripsi</span><textarea name="description"></textarea></label><label class="field"><span>Foto (opsional, maks 5 MB)</span><input type="file" name="image" accept="image/*"></label>
-            <p class="field-hint">Ukuran dan warna akan menjadi pilihan pelanggan. Buat satu SKU untuk setiap kombinasi yang benar-benar tersedia.</p>
-            <button class="button">Buat produk & SKU</button>
+    <div class="admin-section-heading"><div><h2>Produk</h2><p class="muted">Kelola informasi produk dan setiap kombinasi SKU dari kartu produk.</p></div></div>
+    <details class="admin-create-panel">
+        <summary>Tambah produk dan SKU pertama</summary>
+        <form class="form-card" method="post" action="{{ route('admin.products.store') }}" enctype="multipart/form-data">
+            @csrf
+            <div class="admin-form-grid">
+                <label class="field"><span>Nama produk</span><input name="name" value="{{ old('name') }}" required></label>
+                <label class="field"><span>Kategori</span><select name="category_id" required>@foreach($categories as $category)<option value="{{ $category->id }}" @selected(old('category_id') == $category->id)>{{ $category->name }}</option>@endforeach</select></label>
+                <label class="field"><span>Merek (opsional)</span><input name="brand" value="{{ old('brand') }}"></label>
+                <label class="field"><span>Harga jual (Rp)</span><input name="price" type="number" min="0" step="1000" value="{{ old('price') }}" required></label>
+                <label class="field"><span>Deskripsi (opsional)</span><textarea name="description">{{ old('description') }}</textarea></label>
+                <label class="field"><span>Foto (opsional, maks 5 MB)</span><input type="file" name="image" accept="image/jpeg,image/png,image/webp"></label>
+            </div>
+            <fieldset class="admin-variant-create">
+                <legend>SKU pertama</legend>
+                <div class="admin-form-grid">
+                    <label class="field"><span>SKU unik</span><input name="sku" value="{{ old('sku') }}" required></label>
+                    <label class="field"><span>Ukuran / tipe (opsional)</span><input name="size" value="{{ old('size') }}"></label>
+                    <label class="field"><span>Warna (opsional)</span><input name="color" value="{{ old('color') }}"></label>
+                    <label class="field"><span>Harga pokok / SKU (Rp)</span><input name="cost_price" type="number" min="0" step="1000" value="{{ old('cost_price') }}" required></label>
+                </div>
+            </fieldset>
+            <p class="field-hint">Tambahkan satu SKU untuk setiap kombinasi ukuran dan warna yang benar-benar tersedia.</p>
+            <button class="button">Simpan produk</button>
         </form>
-        <div class="panel"><h3>Katalog terkelola</h3><div class="table-wrap"><table><thead><tr><th>Produk</th><th>SKU</th><th>Harga</th><th>Tindakan</th></tr></thead><tbody>
+    </details>
+    <div class="admin-product-list" id="produk-terkelola">
+        <h3>Katalog terkelola <span class="muted">{{ $products->total() }} produk</span></h3>
         @forelse($products as $product)
-            <tr><td colspan="4"><form class="tiny-form" method="post" action="{{ route('admin.products.update',$product) }}">@csrf @method('PATCH')
-                <input name="name" value="{{ $product->name }}" required><select name="category_id">@foreach($categories as $category)<option value="{{ $category->id }}" @selected($product->category_id === $category->id)>{{ $category->name }}</option>@endforeach</select>
-                <input name="brand" value="{{ $product->brand }}" placeholder="Merek"><input type="number" name="price" value="{{ $product->price }}" min="0" step="1000" required>
-                <input type="hidden" name="description" value="{{ $product->description }}"><select name="is_active"><option value="1" @selected($product->is_active)>Aktif</option><option value="0" @selected(!$product->is_active)>Nonaktif</option></select><button class="button button-small">Simpan</button>
-            </form>@foreach($product->variants as $variant)<form class="tiny-form" method="post" action="{{ route('admin.variants.update',$variant) }}" style="margin-top:.35rem">@csrf @method('PATCH')
-                <input name="sku" value="{{ $variant->sku }}" required><input name="size" value="{{ $variant->size }}" placeholder="Ukuran"><input name="color" value="{{ $variant->color }}" placeholder="Warna">
-                <input type="number" name="cost_price" min="0" step="1000" value="{{ $variant->cost_price }}" required><input type="number" name="price_override" min="0" step="1000" value="{{ $variant->price_override }}" placeholder="Harga khusus">
-                <select name="is_active" aria-label="Status SKU {{ $variant->sku }}"><option value="1" @selected($variant->is_active)>SKU aktif</option><option value="0" @selected(!$variant->is_active)>Nonaktif</option></select><button class="button button-small">Simpan SKU</button>
-            </form>@endforeach
-            <form class="tiny-form variant-create-form" method="post" action="{{ route('admin.products.variants.store', $product) }}">@csrf
-                <input name="sku" placeholder="SKU baru" aria-label="SKU varian baru" required>
-                <input name="size" placeholder="Ukuran / tipe" aria-label="Ukuran varian baru">
-                <input name="color" placeholder="Warna" aria-label="Warna varian baru">
-                <input type="number" name="cost_price" min="0" step="1000" placeholder="Harga pokok" aria-label="Harga pokok varian baru" required>
-                <input type="number" name="price_override" min="0" step="1000" placeholder="Harga khusus (opsional)" aria-label="Harga khusus varian baru">
-                <button class="button button-light button-small">Tambah ukuran / warna</button>
-            </form>
-            <p class="field-hint">Nonaktifkan SKU untuk menyembunyikan kombinasi ukuran/warna. Pilihan toko otomatis tidak tersedia saat stok toko habis.</p>
-            <div class="table-actions" style="margin-top:.4rem"><form method="post" action="{{ route('admin.products.destroy',$product) }}">@csrf @method('DELETE')<button class="button button-danger button-small" onclick="return confirm('Arsipkan produk ini?')">Arsipkan</button></form></div></td></tr>
-        @empty<tr><td colspan="4">Belum ada produk.</td></tr>@endforelse
-        </tbody></table></div>{{ $products->links() }}</div>
+            <article class="admin-product-card" id="produk-{{ $product->id }}">
+                <header class="admin-product-heading">
+                    <div><h4>{{ $product->name }}</h4><p>{{ $product->category->name }} · {{ $product->is_active ? 'Aktif' : 'Nonaktif' }}</p></div>
+                    <strong>Rp {{ number_format((float) $product->price, 0, ',', '.') }}</strong>
+                </header>
+                <form class="admin-product-edit" method="post" action="{{ route('admin.products.update', $product) }}">
+                    @csrf
+                    @method('PATCH')
+                    <div class="admin-form-grid">
+                        <label class="field"><span>Nama produk</span><input name="name" value="{{ $product->name }}" required></label>
+                        <label class="field"><span>Kategori</span><select name="category_id" required>@foreach($categories as $category)<option value="{{ $category->id }}" @selected($product->category_id === $category->id)>{{ $category->name }}</option>@endforeach</select></label>
+                        <label class="field"><span>Merek</span><input name="brand" value="{{ $product->brand }}"></label>
+                        <label class="field"><span>Harga jual (Rp)</span><input type="number" name="price" value="{{ $product->price }}" min="0" step="1000" required></label>
+                        <label class="field"><span>Deskripsi</span><textarea name="description">{{ $product->description }}</textarea></label>
+                        <label class="field"><span>Status</span><select name="is_active"><option value="1" @selected($product->is_active)>Aktif</option><option value="0" @selected(!$product->is_active)>Nonaktif</option></select></label>
+                    </div>
+                    <button class="button button-small">Simpan informasi produk</button>
+                </form>
+                <section class="admin-variant-list" aria-label="SKU {{ $product->name }}">
+                    <h5>Ukuran, warna, dan SKU <span class="muted">{{ $product->variants->count() }} SKU</span></h5>
+                    @foreach($product->variants as $variant)
+                        <details class="admin-variant-details" id="sku-{{ $variant->id }}">
+                            <summary>{{ $variant->sku }} · {{ $variant->size ?: 'All Size' }} · {{ $variant->color ?: 'Tanpa warna' }} · {{ $variant->is_active ? 'Aktif' : 'Nonaktif' }}</summary>
+                            <form class="admin-variant-edit" method="post" action="{{ route('admin.variants.update', $variant) }}">
+                                @csrf
+                                @method('PATCH')
+                                <div class="admin-form-grid">
+                                    <label class="field"><span>SKU</span><input name="sku" value="{{ $variant->sku }}" required></label>
+                                    <label class="field"><span>Ukuran / tipe</span><input name="size" value="{{ $variant->size }}"></label>
+                                    <label class="field"><span>Warna</span><input name="color" value="{{ $variant->color }}"></label>
+                                    <label class="field"><span>Harga pokok (Rp)</span><input type="number" name="cost_price" min="0" step="1000" value="{{ $variant->cost_price }}" required></label>
+                                    <label class="field"><span>Harga khusus (opsional)</span><input type="number" name="price_override" min="0" step="1000" value="{{ $variant->price_override }}"></label>
+                                    <label class="field"><span>Status SKU</span><select name="is_active"><option value="1" @selected($variant->is_active)>Aktif</option><option value="0" @selected(!$variant->is_active)>Nonaktif</option></select></label>
+                                </div>
+                                <button class="button button-small">Simpan SKU</button>
+                            </form>
+                        </details>
+                    @endforeach
+                    <details class="admin-add-variant">
+                        <summary>Tambah ukuran / warna</summary>
+                        <form class="admin-variant-edit" method="post" action="{{ route('admin.products.variants.store', $product) }}">
+                            @csrf
+                            <div class="admin-form-grid">
+                                <label class="field"><span>SKU unik</span><input name="sku" required></label>
+                                <label class="field"><span>Ukuran / tipe</span><input name="size"></label>
+                                <label class="field"><span>Warna</span><input name="color"></label>
+                                <label class="field"><span>Harga pokok (Rp)</span><input type="number" name="cost_price" min="0" step="1000" required></label>
+                                <label class="field"><span>Harga khusus (opsional)</span><input type="number" name="price_override" min="0" step="1000"></label>
+                            </div>
+                            <button class="button button-light button-small">Simpan SKU baru</button>
+                        </form>
+                    </details>
+                </section>
+                <form class="admin-product-archive" method="post" action="{{ route('admin.products.destroy', $product) }}">@csrf @method('DELETE')<button class="button button-danger button-small" onclick="return confirm('Arsipkan produk ini?')">Arsipkan produk</button></form>
+            </article>
+        @empty
+            <p class="empty-state">Belum ada produk. Gunakan tombol “Tambah produk dan SKU pertama” untuk memulai.</p>
+        @endforelse
+        <div class="pagination">{{ $products->links() }}</div>
     </div>
 </section>
+<script>
+const productAnchor=window.location.hash;
+if(productAnchor){
+    const target=document.querySelector(productAnchor);
+    if(target instanceof HTMLDetailsElement){target.open=true}
+}
+</script>
 @endif
 
 @if($page === 'categories')
 <section class="admin-section" id="kategori">
-    <h2>Kategori</h2>
-    <div class="split">
-        <form class="form-card" method="post" action="{{ route('admin.categories.store') }}">@csrf<h3>Tambah kategori</h3><label class="field"><span>Nama</span><input name="name" required></label><label class="field"><span>Deskripsi</span><textarea name="description"></textarea></label><button class="button">Simpan kategori</button></form>
-        <div class="panel"><h3>Kategori terkelola</h3>@foreach($categories as $category)<div class="order-card">
-            <form class="tiny-form" method="post" action="{{ route('admin.categories.update',$category) }}">@csrf @method('PATCH')<input name="name" value="{{ $category->name }}" required><input name="description" value="{{ $category->description }}" placeholder="Deskripsi"><select name="is_active"><option value="1" @selected($category->is_active)>Aktif</option><option value="0" @selected(!$category->is_active)>Nonaktif</option></select><button class="button button-small">Simpan</button></form>
-            <div class="table-actions" style="margin-top:.4rem"><span class="muted">{{ $category->products_count }} produk</span><form method="post" action="{{ route('admin.categories.destroy',$category) }}">@csrf @method('DELETE')<button class="button button-danger button-small" @disabled($category->products_count > 0)>Hapus</button></form></div>
-        </div>@endforeach</div>
+    <div class="admin-section-heading"><div><h2>Kategori</h2><p class="muted">Atur nama, deskripsi, dan status kategori produk.</p></div></div>
+    <div class="admin-category-layout">
+        <form class="form-card admin-category-create" method="post" action="{{ route('admin.categories.store') }}">@csrf
+            <h3>Tambah kategori</h3>
+            <label class="field"><span>Nama kategori</span><input name="name" value="{{ old('name') }}" required></label>
+            <label class="field"><span>Deskripsi (opsional)</span><textarea name="description">{{ old('description') }}</textarea></label>
+            <button class="button">Simpan kategori</button>
+        </form>
+        <div class="admin-category-list" id="kategori-terkelola">
+            <h3>Kategori terkelola <span class="muted">{{ $categories->count() }} kategori</span></h3>
+            @forelse($categories as $category)
+                <article class="admin-category-card" id="kategori-{{ $category->id }}">
+                    <header><div><h4>{{ $category->name }}</h4><span class="badge">{{ $category->is_active ? 'Aktif' : 'Nonaktif' }}</span></div><span class="admin-category-count">{{ $category->products_count }} produk</span></header>
+                    <form class="admin-category-edit" method="post" action="{{ route('admin.categories.update', $category) }}">
+                        @csrf
+                        @method('PATCH')
+                        <div class="admin-form-grid">
+                            <label class="field"><span>Nama kategori</span><input name="name" value="{{ $category->name }}" required></label>
+                            <label class="field"><span>Status</span><select name="is_active"><option value="1" @selected($category->is_active)>Aktif</option><option value="0" @selected(!$category->is_active)>Nonaktif</option></select></label>
+                            <label class="field"><span>Deskripsi</span><textarea name="description">{{ $category->description }}</textarea></label>
+                        </div>
+                        <div class="table-actions">
+                            <button class="button button-small">Simpan perubahan</button>
+                            <button class="button button-danger button-small" type="submit" form="delete-category-{{ $category->id }}" @disabled($category->products_count > 0)>Hapus</button>
+                        </div>
+                    </form>
+                    <form id="delete-category-{{ $category->id }}" method="post" action="{{ route('admin.categories.destroy', $category) }}">@csrf @method('DELETE')</form>
+                </article>
+            @empty
+                <p class="empty-state">Belum ada kategori.</p>
+            @endforelse
+        </div>
     </div>
 </section>
 @endif
@@ -131,7 +216,7 @@
 @if($page === 'branch-payment')
 <section class="admin-section" id="pembayaran-cabang">
     <h2>Rekening & QRIS setiap cabang</h2>
-    <p class="muted">Pelanggan hanya melihat instruksi pembayaran untuk cabang yang memenuhi pesanannya. QRIS disimpan privat dan tidak dapat diakses melalui URL publik.</p>
+    <p class="muted">Rekening dan QRIS ini dipakai untuk pembayaran manual saat Midtrans tidak aktif. Untuk konfirmasi otomatis saat hosting, gunakan Midtrans production dan aktifkan notifikasi pembayaran.</p>
     <div class="branch-payment-grid">
         @foreach($branches as $branch)
             <article class="branch-payment-card">
@@ -139,9 +224,9 @@
                 <form class="form-card" method="post" action="{{ route('admin.branches.payment.update', $branch) }}" enctype="multipart/form-data">
                     @csrf
                     @method('PATCH')
-                    <label class="field"><span>Nama bank (opsional)</span><input name="payment_bank_name" value="{{ old('payment_bank_name', $branch->payment_bank_name) }}" autocomplete="off"></label>
+                    <label class="field"><span>Nama bank</span><select name="payment_bank_name" autocomplete="off"><option value="">Pilih bank</option>@foreach($bankNames as $bankValue => $bankLabel)<option value="{{ $bankValue }}" @selected(old('payment_bank_name', $branch->payment_bank_name) === $bankValue)>{{ $bankLabel }}</option>@endforeach</select></label>
                     <label class="field"><span>Nama pemilik rekening</span><input name="payment_account_name" value="{{ old('payment_account_name', $branch->payment_account_name) }}" autocomplete="off"></label>
-                    <label class="field"><span>Nomor rekening</span><input name="payment_account_number" value="{{ old('payment_account_number', $branch->payment_account_number) }}" inputmode="numeric" autocomplete="off"></label>
+                    <label class="field"><span>Nomor rekening</span><input name="payment_account_number" value="{{ old('payment_account_number', $branch->payment_account_number) }}" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" autocomplete="off"><small>Angka saja, maksimal 20 digit.</small></label>
                     <label class="field"><span>Unggah gambar QRIS (PNG/JPG/WebP, maks 5 MB)</span><input type="file" name="qris_image" accept="image/png,image/jpeg,image/webp"></label>
                     @if($branch->qris_image_path)
                         <div class="qris-admin-preview"><img class="qris-image" src="{{ route('admin.branches.qris', $branch) }}" alt="QRIS cabang {{ $branch->name }}"><label><input type="checkbox" name="remove_qris" value="1"> Hapus QRIS tersimpan</label></div>

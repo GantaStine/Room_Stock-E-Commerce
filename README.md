@@ -43,7 +43,7 @@ Web e-commerce Roomstock berbasis Laravel untuk streetwear dan fashion. Melayani
 - Storefront editorial streetwear, katalog fashion, pencarian produk, kategori Pria/Wanita/Olahraga/Aksesoris, filter cabang, ketersediaan ukuran, dan informasi tiga toko.
 - Akun pelanggan, profil, keranjang CRUD, favorit, checkout, unggah bukti pembayaran, pelacakan pesanan, dan ulasan.
 - Checkout dapat menggabungkan barang dari beberapa toko dan membuat pesanan serta pembayaran terpisah per toko. QRIS dinamis dan transfer bank diproses melalui Midtrans; pembayaran berubah menjadi lunas setelah konfirmasi server Midtrans. Ambil di toko juga mendukung pembayaran tunai.
-- Ongkir kurir dihitung per toko dari jarak rute OSRM. Tarif awal Rp10.000 untuk 3 km pertama, lalu Rp2.500 per km tambahan (dibulatkan ke kilometer berikutnya), ditambah biaya tambahan Owner yang awalnya Rp0.
+- Ongkir kurir dihitung per toko dari jarak rute OSRM; setiap toko hanya melayani tujuan dengan rute maksimal 50 km. Tarif awal Rp10.000 untuk 3 km pertama, lalu Rp2.500 per km tambahan (dibulatkan ke kilometer berikutnya), ditambah biaya tambahan Owner yang awalnya Rp0.
 - OTP enam digit melalui email untuk Owner dan staf cabang; masa berlaku 3 menit dan maksimal 5 percobaan per kode.
 - Pembatasan percobaan login pelanggan dan permintaan OTP staf: maksimal 5 percobaan per email dan alamat IP dalam 5 menit.
 - Status pembayaran QRIS dan transfer bank diperbarui melalui notifikasi Midtrans tervalidasi. Pelanggan dapat meminta pemeriksaan status langsung ke API Midtrans; bukti pembayaran manual tetap hanya untuk pembayaran lama.
@@ -55,7 +55,7 @@ Web e-commerce Roomstock berbasis Laravel untuk streetwear dan fashion. Melayani
 
 Pesanan kurir dibayar melalui halaman Midtrans dengan QRIS dinamis atau transfer bank/Virtual Account. Midtrans mengirim notifikasi pembayaran ke endpoint aplikasi; aplikasi memverifikasi signature lalu meminta status transaksi ke API Midtrans sebelum mengubah pesanan menjadi lunas. Setelah lunas, staf cabang memperbarui status pemenuhan menjadi diproses dan dikirim; pelanggan dapat memantau status tersebut di halaman Pesanan. Ambil di toko juga mendukung pembayaran tunai kepada staf sebelum pesanan diproses. Pembayaran transfer manual dan QRIS statis hanya dipertahankan untuk pesanan lama.
 
-Untuk kurir, pelanggan perlu mengizinkan lokasi pada browser agar aplikasi dapat meminta jarak rute ke OSRM. Alamat jalan pelanggan tidak dikirim ke layanan rute dan koordinat tujuan tidak disimpan dalam pesanan. Estimasi ongkir gagal secara eksplisit bila rute tidak tersedia; pesanan tidak dibuat dengan tarif tebakan. Atur `OSRM_ROUTER_URL` di `.env` bila menggunakan layanan OSRM lain. Owner perlu mengisi koordinat akurat setiap toko melalui dashboard sebelum checkout kurir dapat digunakan. Pickup yang belum dibayar kedaluwarsa setelah 24 jam; pesanan yang sudah dibayar atau bukti pembayarannya sedang ditinjau tidak dibatalkan otomatis.
+Untuk kurir, pelanggan perlu mengizinkan lokasi pada browser atau mencari alamat agar aplikasi dapat menghitung jarak rute. Saat pencarian alamat digunakan, teks alamat dikirim ke Nominatim (OpenStreetMap); koordinat tujuan dikirim ke OSRM untuk estimasi rute. Koordinat tujuan tidak disimpan dalam pesanan. Checkout menampilkan pemberitahuan pemrosesan data lokasi dan atribusi OpenStreetMap/OSRM. Estimasi ongkir gagal secara eksplisit bila rute tidak tersedia; pesanan tidak dibuat dengan tarif tebakan. Atur `OSRM_ROUTER_URL` dan `NOMINATIM_URL` di `.env` bila menggunakan layanan lain. Endpoint publik bawaan bersifat best-effort, tidak memiliki SLA, dan tunduk pada kebijakan penggunaan penyedianya; gunakan penyedia terkelola atau layanan sendiri untuk produksi bila trafik/bisnis memerlukannya. Owner perlu mengisi koordinat akurat setiap toko melalui dashboard sebelum checkout kurir dapat digunakan. Pickup yang belum dibayar kedaluwarsa setelah 24 jam; pesanan yang sudah dibayar atau bukti pembayarannya sedang ditinjau tidak dibatalkan otomatis.
 
 Jangan gunakan akun staf atau konfigurasi mail pengembangan di produksi.
 
@@ -65,12 +65,13 @@ Foto seed pada `public/images/products` dan `public/images/categories` adalah fo
 
 ## Pemeriksaan sebelum produksi
 
-- Atur `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` HTTPS, `APP_KEY`, serta cookie sesi aman pada `.env`.
+- Atur `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` HTTPS, `APP_KEY`, dan `SESSION_SECURE_COOKIE=true` pada `.env` hosting. Biarkan `SESSION_HTTP_ONLY=true` dan `SESSION_SAME_SITE=lax`.
 - Gunakan database produksi tersendiri, jalankan migrasi melalui proses deployment, dan buat akun Owner dengan `roomstock:create-staff`.
 - Konfigurasikan SMTP produksi untuk OTP; mailer `log` hanya cocok untuk pengembangan.
 - Atur Server Key Midtrans dan mode produksi hanya setelah aktivasi merchant. Daftarkan URL notifikasi HTTPS publik `/midtrans/notifications`; jangan pernah menaruh Server Key di kode frontend atau repository.
 - Owner harus mengisi koordinat akurat setiap toko dan mengaktifkan metode QRIS/Virtual Account pada akun merchant Midtrans; lengkapi juga foto produk milik toko, kontak toko, dan alamat operasional sebelum menerima pesanan publik.
 - Aktifkan HTTPS, jadwalkan `schedule:run` setiap menit, dan siapkan backup database serta file produk.
+- Pastikan hosting mengarahkan document root ke `public` atau gunakan aturan rewrite yang sudah disiapkan; uji bahwa `.env`, `.git`, `vendor`, `storage` privat, dan source PHP tidak dapat diakses melalui web.
 
 ## Pengujian
 

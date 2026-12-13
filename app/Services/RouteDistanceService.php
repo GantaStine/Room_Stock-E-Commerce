@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DeliveryRadiusExceededException;
 use App\Exceptions\RouteDistanceUnavailableException;
 use App\Models\Branch;
 use App\Models\ShippingSetting;
@@ -11,6 +12,8 @@ use Illuminate\Support\Facades\Log;
 
 class RouteDistanceService
 {
+    private const MAX_DELIVERY_DISTANCE_KM = 50;
+
     /**
      * @return array{distance_km: float, shipping_fee: float}
      */
@@ -31,7 +34,11 @@ class RouteDistanceService
         $url = rtrim((string) config('services.osrm.url'), '/').'/route/v1/driving/'.$coordinates;
 
         try {
-            $response = Http::connectTimeout(2)
+            $response = Http::withHeaders([
+                'User-Agent' => config('app.name').' ('.config('app.url').')',
+                'Referer' => config('app.url'),
+            ])
+                ->connectTimeout(2)
                 ->timeout(5)
                 ->get($url, ['overview' => 'false']);
         } catch (ConnectionException $exception) {
@@ -50,6 +57,10 @@ class RouteDistanceService
             ]);
 
             throw new RouteDistanceUnavailableException('Layanan perhitungan rute mengembalikan hasil yang tidak valid.');
+        }
+
+        if ($distanceMeters > self::MAX_DELIVERY_DISTANCE_KM * 1000) {
+            throw new DeliveryRadiusExceededException('Alamat pengiriman berada di luar jangkauan maksimum 50 km dari toko.');
         }
 
         $extraKilometers = max(

@@ -1,0 +1,5 @@
+RewriteEngine On
+RewriteRule (^|/)\.(env|git|svn|hg)(\.|/|$) - [F,END,NC]
+RewriteRule ^storage/(.*)$ /storage/app/public/$1 [END]
+RewriteCond %{REQUEST_URI} !^/public/
+RewriteRule ^(.*)$ /public/$1 [L]

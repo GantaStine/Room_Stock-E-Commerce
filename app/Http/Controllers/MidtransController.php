@@ -158,6 +158,10 @@ class MidtransController extends Controller
                 return;
             }
 
+            if (in_array($lockedPayment->status, ['verified', 'paid_after_cancellation'], true)) {
+                return;
+            }
+
             if (in_array($transactionStatus, ['settlement', 'capture'], true) &&
                 ($transactionStatus !== 'capture' || ($status['fraud_status'] ?? null) === 'accept')) {
                 if ($order->status === 'cancelled') {
@@ -199,7 +203,7 @@ class MidtransController extends Controller
                 default => null,
             };
 
-            if ($nextPaymentStatus && $lockedPayment->status !== 'verified') {
+            if ($nextPaymentStatus) {
                 $lockedPayment->update([
                     'status' => $nextPaymentStatus,
                     'gateway_transaction_id' => $transactionId,

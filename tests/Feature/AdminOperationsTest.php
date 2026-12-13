@@ -21,6 +21,7 @@ class AdminOperationsTest extends TestCase
 
     public function test_admin_features_open_as_separate_pages(): void
     {
+        Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
         $owner = User::create([
             'name' => 'Roomstock Owner',
             'email' => 'page-owner@example.com',
@@ -45,11 +46,20 @@ class AdminOperationsTest extends TestCase
             ->assertOk()
             ->assertSee('Produk & SKU')
             ->assertSee('Tambah produk')
+            ->assertSee('id="produk-terkelola"', false)
             ->assertDontSee('Mutasi stok antar cabang');
-
         $this->get(route('admin.orders.index'))->assertOk()->assertSee('Pesanan terbaru & verifikasi pembayaran', false);
-        $this->get(route('admin.categories.index'))->assertOk()->assertSee('Tambah kategori');
-        $this->get(route('admin.branches.payment.index'))->assertOk()->assertSee('Rekening & QRIS setiap cabang', false);
+        $this->get(route('admin.categories.index'))
+            ->assertOk()
+            ->assertSee('Tambah kategori')
+            ->assertSee('admin-category-layout', false);
+        $this->get(route('admin.branches.payment.index'))
+            ->assertOk()
+            ->assertSee('Rekening & QRIS setiap cabang', false)
+            ->assertSee('name="payment_bank_name"', false)
+            ->assertSee('Nama bank')
+            ->assertDontSee('Nama bank (opsional)')
+            ->assertSee('Pilih bank');
         $this->get(route('admin.shipping.index'))->assertOk()->assertSee('Tarif kurir & lokasi toko', false);
         $this->get(route('admin.transfers.index'))->assertOk()->assertSee('Ajukan mutasi');
         $this->get(route('admin.vouchers.index'))->assertOk()->assertSee('Buat voucher baru');
@@ -58,6 +68,69 @@ class AdminOperationsTest extends TestCase
             ->assertOk()
             ->assertSee('Kelola akses akun pelanggan.')
             ->assertSee('Pelanggan');
+    }
+
+    public function test_admin_order_list_shows_product_names_skus_and_variant_details(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Roomstock Heritage Tee',
+            'slug' => 'roomstock-heritage-tee-admin-order',
+            'price' => 169000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'RS-ORDER-ITEM-001',
+            'size' => 'M',
+            'color' => 'Hitam',
+            'cost_price' => 90000,
+        ]);
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'admin-order-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $order = CustomerOrder::create([
+            'order_number' => 'RS-ADMIN-ORDER-001',
+            'user_id' => $customer->id,
+            'branch_id' => $branch->id,
+            'status' => 'awaiting_payment',
+            'fulfillment_method' => 'pickup',
+            'recipient_name' => $customer->name,
+            'recipient_phone' => '08123456789',
+            'subtotal' => 338000,
+            'shipping_fee' => 0,
+            'discount_amount' => 0,
+            'total' => 338000,
+        ]);
+        OrderItem::create([
+            'order_id' => $order->id,
+            'product_variant_id' => $variant->id,
+            'product_name' => 'Roomstock Heritage Tee',
+            'sku' => 'RS-ORDER-ITEM-001',
+            'size' => 'M',
+            'color' => 'Hitam',
+            'quantity' => 2,
+            'unit_price' => 169000,
+            'unit_cost' => 90000,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'admin-order-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.orders.index'))
+            ->assertOk()
+            ->assertSee('Produk & SKU', false)
+            ->assertSee('Roomstock Heritage Tee')
+            ->assertSee('RS-ORDER-ITEM-001')
+            ->assertSee('Hitam')
+            ->assertSee('2 pcs');
     }
 
     public function test_dashboard_profit_uses_completed_order_totals_for_selected_branch(): void
@@ -507,6 +580,39 @@ class AdminOperationsTest extends TestCase
         ]);
     }
 
+    public function test_saving_a_product_returns_to_its_card_without_resetting_the_catalog_position(): void
+    {
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Roomstock Tee',
+            'slug' => 'roomstock-tee-scroll-test',
+            'price' => 200000,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'product-scroll-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->patch(route('admin.products.update', $product), [
+                'category_id' => $category->id,
+                'name' => 'Roomstock Tee Updated',
+                'price' => 210000,
+                'is_active' => true,
+            ])
+            ->assertRedirect(route('admin.products.index').'#produk-'.$product->id);
+
+        $this->assertDatabaseHas('products', [
+            'id' => $product->id,
+            'name' => 'Roomstock Tee Updated',
+            'price' => 210000,
+        ]);
+    }
+
     public function test_category_slug_conflicts_are_reported_as_validation_errors(): void
     {
         Category::create(['name' => 'Pria-Wanita', 'slug' => 'pria-wanita']);
@@ -545,7 +651,7 @@ class AdminOperationsTest extends TestCase
         $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
             ->from(route('admin.categories.index'))
             ->delete(route('admin.categories.destroy', $category))
-            ->assertRedirect(route('admin.categories.index'))
+            ->assertRedirect(route('admin.categories.index').'#kategori-'.$category->id)
             ->assertSessionHas('error', 'Kategori yang masih dipakai produk tidak dapat dihapus.');
 
         $this->get(route('admin.categories.index'))
@@ -570,7 +676,59 @@ class AdminOperationsTest extends TestCase
             ->assertDontSee('name="current_password" value=', false);
     }
 
-    public function test_branch_admin_cannot_open_owner_only_settings_pages(): void
+    public function test_customer_profile_rejects_a_phone_number_with_symbols(): void
+    {
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'profile-phone-customer@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->actingAs($customer)
+            ->from(route('profile.edit'))
+            ->patch(route('profile.update'), [
+                'name' => $customer->name,
+                'email' => $customer->email,
+                'phone' => '08123-456-789',
+                'address' => 'Jalan Jambi',
+            ])
+            ->assertRedirect(route('profile.edit'))
+            ->assertSessionHasErrors([
+                'phone' => 'Nomor telepon harus berupa 10–13 angka dan diawali 08.',
+            ]);
+
+        $this->assertDatabaseHas('users', [
+            'id' => $customer->id,
+            'phone' => null,
+        ]);
+    }
+
+    public function test_customer_profile_saves_a_long_address(): void
+    {
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'profile-address-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $address = str_repeat('Alamat lengkap dan petunjuk rumah, ', 20).'Nomor 12';
+
+        $this->actingAs($customer)
+            ->from(route('profile.edit'))
+            ->patch(route('profile.update'), [
+                'name' => $customer->name,
+                'email' => $customer->email,
+                'address' => $address,
+            ])
+            ->assertRedirect(route('profile.edit'))
+            ->assertSessionHasNoErrors();
+
+        $this->assertDatabaseHas('users', [
+            'id' => $customer->id,
+            'address' => $address,
+        ]);
+    }
+
+    public function test_branch_admin_cannot_open_owner_only_pages_or_manage_customers(): void
     {
         $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
         $staff = User::create([
@@ -580,6 +738,11 @@ class AdminOperationsTest extends TestCase
             'role' => 'branch_admin',
             'branch_id' => $branch->id,
         ]);
+        $customer = User::create([
+            'name' => 'Roomstock Customer',
+            'email' => 'restricted-customer@example.com',
+            'password' => 'password-long',
+        ]);
 
         $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
             ->get(route('admin.branches.payment.index'))
@@ -587,5 +750,16 @@ class AdminOperationsTest extends TestCase
 
         $this->get(route('admin.shipping.index'))
             ->assertForbidden();
+
+        $this->get(route('admin.customers.index'))
+            ->assertForbidden();
+
+        $this->patch(route('admin.customers.toggle', $customer))
+            ->assertForbidden();
+
+        $this->assertDatabaseHas('users', [
+            'id' => $customer->id,
+            'is_active' => true,
+        ]);
     }
 }

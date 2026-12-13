@@ -10,5 +10,7 @@
     @endif
     <a href="{{ route('admin.transfers.index') }}" @if($page === 'transfers') aria-current="page" @endif>Mutasi</a>
     <a href="{{ route('admin.vouchers.index') }}" @if($page === 'vouchers') aria-current="page" @endif>Voucher</a>
-    <a href="{{ route('admin.customers.index') }}" @if($page === 'customers') aria-current="page" @endif>Pelanggan</a>
+    @if(auth()->user()->role === 'owner')
+        <a href="{{ route('admin.customers.index') }}" @if($page === 'customers') aria-current="page" @endif>Pelanggan</a>
+    @endif
 </nav>

@@ -9,6 +9,7 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\Review;
 use App\Models\Wishlist;
+use App\Rules\IndonesianMobileNumber;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -23,16 +24,16 @@ class StorefrontController extends Controller
             ->where('is_active', true)
             ->orderBy('id')
             ->get();
-            foreach ($branches as $branch) {
-                $branch->setAttribute(
-                    'available_stock',
-                    $branch->inventories
-                        ->filter(fn ($inventory) => $inventory->variant?->is_active
-                            && $inventory->variant?->product?->is_active
-                            && $inventory->variant?->product?->category?->is_active)
-                        ->sum(fn ($inventory) => $inventory->qty_available)
-                );
-            }
+        foreach ($branches as $branch) {
+            $branch->setAttribute(
+                'available_stock',
+                $branch->inventories
+                    ->filter(fn ($inventory) => $inventory->variant?->is_active
+                        && $inventory->variant?->product?->is_active
+                        && $inventory->variant?->product?->category?->is_active)
+                    ->sum(fn ($inventory) => $inventory->qty_available)
+            );
+        }
 
         return view('guest.home', [
             'products' => Product::with(['category', 'variants.inventories.branch'])
@@ -129,7 +130,7 @@ class StorefrontController extends Controller
         $data = $request->validate([
             'name' => ['required', 'string', 'max:120'],
             'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($request->user()->id)],
-            'phone' => ['nullable', 'string', 'max:30'],
+            'phone' => ['nullable', 'string', new IndonesianMobileNumber],
             'address' => ['nullable', 'string', 'max:1000'],
             'current_password' => ['required_with:password', 'current_password'],
             'password' => ['nullable', 'string', 'min:8', 'confirmed'],

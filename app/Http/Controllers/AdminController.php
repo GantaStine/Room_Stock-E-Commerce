@@ -28,6 +28,25 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class AdminController extends Controller
 {
+    private const BANK_NAMES = [
+        'BCA' => 'Bank Central Asia (BCA)',
+        'BNI' => 'Bank Negara Indonesia (BNI)',
+        'BRI' => 'Bank Rakyat Indonesia (BRI)',
+        'MANDIRI' => 'Bank Mandiri',
+        'BTN' => 'Bank Tabungan Negara (BTN)',
+        'BSI' => 'Bank Syariah Indonesia (BSI)',
+        'CIMB Niaga' => 'CIMB Niaga',
+        'Danamon' => 'Bank Danamon',
+        'PermataBank' => 'PermataBank',
+        'Maybank Indonesia' => 'Maybank Indonesia',
+        'OCBC' => 'OCBC',
+        'BTPN' => 'BTPN',
+        'Bank Jago' => 'Bank Jago',
+        'SeaBank' => 'SeaBank',
+        'Bank Mega' => 'Bank Mega',
+        'Bank Jambi' => 'Bank Jambi',
+    ];
+
     public function dashboard(Request $request, string $page = 'overview'): View
     {
         abort_unless(in_array($page, [
@@ -64,7 +83,7 @@ class AdminController extends Controller
                 ->orderBy('branch_id')->get();
             $data += compact('branches', 'branchId', 'inventory');
         } elseif ($page === 'orders') {
-            $orders = $this->staffOrders($request)->with(['user', 'branch', 'payment'])
+            $orders = $this->staffOrders($request)->with(['user', 'branch', 'payment', 'items'])
                 ->latest()->take(50)->get();
             $data += compact('orders');
         } elseif ($page === 'products') {
@@ -79,7 +98,7 @@ class AdminController extends Controller
             $data += compact('categories');
         } elseif ($page === 'branch-payment') {
             $branches = Branch::where('is_active', true)->orderBy('name')->get();
-            $data += compact('branches');
+            $data += ['branches' => $branches, 'bankNames' => self::BANK_NAMES];
         } elseif ($page === 'shipping') {
             $branches = Branch::where('is_active', true)->orderBy('name')->get();
             $shippingSettings = ShippingSetting::current();
@@ -138,11 +157,23 @@ class AdminController extends Controller
     {
         abort_unless($request->user()->role === 'owner', 403, 'Pengaturan pembayaran cabang hanya dapat diubah Owner.');
         $data = $request->validate([
-            'payment_bank_name' => ['nullable', 'required_with:payment_account_name,payment_account_number', 'string', 'max:100'],
+            'payment_bank_name' => [
+                'nullable',
+                'required_with:payment_account_name,payment_account_number',
+                'string',
+                Rule::in(array_keys(self::BANK_NAMES)),
+            ],
             'payment_account_name' => ['nullable', 'required_with:payment_bank_name,payment_account_number', 'string', 'max:120'],
-            'payment_account_number' => ['nullable', 'required_with:payment_bank_name,payment_account_name', 'string', 'max:60'],
+            'payment_account_number' => [
+                'nullable',
+                'required_with:payment_bank_name,payment_account_name',
+                'string',
+                'regex:/\A[0-9]{1,20}\z/',
+            ],
             'qris_image' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
             'remove_qris' => ['nullable', 'boolean'],
+        ], [
+            'payment_account_number.regex' => 'Nomor rekening hanya boleh berisi angka, maksimal 20 digit.',
         ]);
         $attributes = Arr::only($data, ['payment_bank_name', 'payment_account_name', 'payment_account_number']);
 
@@ -219,7 +250,7 @@ class AdminController extends Controller
             }
         });
 
-        return back()->with('success', 'Produk dan SKU berhasil dibuat.');
+        return back()->withFragment('produk-terkelola')->with('success', 'Produk dan SKU berhasil dibuat.');
     }
 
     public function storeVariant(Request $request, Product $product): RedirectResponse
@@ -232,7 +263,7 @@ class AdminController extends Controller
             'price_override' => ['nullable', 'numeric', 'min:0'],
         ]);
 
-        DB::transaction(function () use ($data, $product): void {
+        $variant = DB::transaction(function () use ($data, $product): ProductVariant {
             $variant = $product->variants()->create($data + ['is_active' => true]);
 
             foreach (Branch::all() as $branch) {
@@ -241,9 +272,11 @@ class AdminController extends Controller
                     'product_variant_id' => $variant->id,
                 ]);
             }
+
+            return $variant;
         });
 
-        return back()->with('success', 'Varian produk berhasil ditambahkan.');
+        return back()->withFragment('sku-'.$variant->id)->with('success', 'Varian produk berhasil ditambahkan.');
     }
 
     public function updateProduct(Request $request, Product $product): RedirectResponse
@@ -258,14 +291,14 @@ class AdminController extends Controller
         ]);
         $product->update($data);
 
-        return back()->with('success', 'Informasi produk diperbarui.');
+        return back()->withFragment('produk-'.$product->id)->with('success', 'Informasi produk diperbarui.');
     }
 
     public function deleteProduct(Product $product): RedirectResponse
     {
         $product->delete();
 
-        return back()->with('success', 'Produk disembunyikan dari katalog.');
+        return back()->withFragment('produk-terkelola')->with('success', 'Produk disembunyikan dari katalog.');
     }
 
     public function updateVariant(Request $request, ProductVariant $variant): RedirectResponse
@@ -280,7 +313,7 @@ class AdminController extends Controller
         ]);
         $variant->update($data);
 
-        return back()->with('success', 'SKU dan harga pokok diperbarui.');
+        return back()->withFragment('sku-'.$variant->id)->with('success', 'SKU dan harga pokok diperbarui.');
     }
 
     public function storeCategory(Request $request): RedirectResponse
@@ -293,7 +326,7 @@ class AdminController extends Controller
         validator(['slug' => $slug], ['slug' => ['required', 'string', 'max:100', Rule::unique('categories', 'slug')]])->validate();
         Category::create($data + ['slug' => $slug]);
 
-        return back()->with('success', 'Kategori berhasil dibuat.');
+        return back()->withFragment('kategori-terkelola')->with('success', 'Kategori berhasil dibuat.');
     }
 
     public function updateCategory(Request $request, Category $category): RedirectResponse
@@ -307,18 +340,18 @@ class AdminController extends Controller
         validator(['slug' => $slug], ['slug' => [Rule::unique('categories', 'slug')->ignore($category->id)]])->validate();
         $category->update($data + ['slug' => $slug]);
 
-        return back()->with('success', 'Kategori diperbarui.');
+        return back()->withFragment('kategori-'.$category->id)->with('success', 'Kategori diperbarui.');
     }
 
     public function deleteCategory(Category $category): RedirectResponse
     {
         if (Product::withTrashed()->where('category_id', $category->id)->exists()) {
-            return back()->with('error', 'Kategori yang masih dipakai produk tidak dapat dihapus.');
+            return back()->withFragment('kategori-'.$category->id)->with('error', 'Kategori yang masih dipakai produk tidak dapat dihapus.');
         }
 
         $category->delete();
 
-        return back()->with('success', 'Kategori dihapus.');
+        return back()->withFragment('kategori-terkelola')->with('success', 'Kategori dihapus.');
     }
 
     public function adjustStock(Request $request, ProductVariant $variant): RedirectResponse
@@ -485,13 +518,15 @@ class AdminController extends Controller
 
     public function customers(Request $request): View
     {
+        abort_unless($request->user()->role === 'owner', 403, 'Pengelolaan pelanggan hanya dapat diakses Owner.');
         $customers = User::where('role', 'customer')->withCount('cart')->latest()->paginate(20);
 
         return view('admin.customers', compact('customers') + ['page' => 'customers']);
     }
 
-    public function toggleCustomer(User $user): RedirectResponse
+    public function toggleCustomer(Request $request, User $user): RedirectResponse
     {
+        abort_unless($request->user()->role === 'owner', 403, 'Pengelolaan pelanggan hanya dapat diakses Owner.');
         abort_unless($user->role === 'customer', 404);
         $user->update(['is_active' => ! $user->is_active]);
 
