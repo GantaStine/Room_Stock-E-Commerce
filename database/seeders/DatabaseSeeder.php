@@ -5,7 +5,6 @@ namespace Database\Seeders;
 use App\Models\Branch;
 use App\Models\Category;
 use App\Models\ShippingSetting;
-use App\Models\Voucher;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Str;
 
@@ -71,28 +70,6 @@ class DatabaseSeeder extends Seeder
             );
         }
 
-        $this->call(RoomstockCatalogSeeder::class);
         ShippingSetting::current();
-
-        Voucher::firstOrCreate(
-            ['code' => 'ROOMSTOCK10'],
-            [
-                'name' => 'Selamat datang',
-                'discount_type' => 'percent',
-                'discount_value' => 10,
-                'minimum_purchase' => 0,
-                'is_active' => true,
-            ]
-        );
-        Voucher::firstOrCreate(
-            ['code' => 'JAMBI15'],
-            [
-                'name' => 'Jambi Style',
-                'discount_type' => 'percent',
-                'discount_value' => 15,
-                'minimum_purchase' => 0,
-                'is_active' => true,
-            ]
-        );
     }
 }

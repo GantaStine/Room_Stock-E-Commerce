@@ -67,7 +67,7 @@
                 Pembayaran transfer bank dan QRIS dilakukan langsung ke rekening atau QRIS cabang. Unggah bukti pembayaran pada halaman pesanan.
             @endif
         </p>
-        <label class="field"><span>Kode voucher (opsional)</span><input name="voucher_code" value="{{ old('voucher_code') }}" placeholder="ROOMSTOCK10"></label>
+        <label class="field"><span>Kode voucher (opsional)</span><input name="voucher_code" value="{{ old('voucher_code') }}" placeholder="Masukkan kode voucher"></label>
         <p class="footer-note">Tunai hanya tersedia untuk ambil di toko.</p>
     </div>
 

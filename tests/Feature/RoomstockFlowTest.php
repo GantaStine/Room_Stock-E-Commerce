@@ -12,13 +12,21 @@ use App\Models\Payment;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\User;
+use App\Notifications\VerifyCustomerEmail;
+use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\URL;
+use Laravel\Socialite\Contracts\Provider;
+use Laravel\Socialite\Facades\Socialite;
+use Laravel\Socialite\Two\User as SocialiteUser;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -69,19 +77,27 @@ class RoomstockFlowTest extends TestCase
     #[DataProvider('validIndonesianMobileNumbers')]
     public function test_registration_accepts_indonesian_mobile_numbers_between_ten_and_thirteen_digits(string $phone): void
     {
+        Notification::fake();
+
         $this->post(route('register.submit'), [
             'name' => 'Roomstock Customer',
-            'email' => 'valid-phone@example.com',
+            'email' => 'Valid-Phone@Example.com',
             'phone' => $phone,
             'password' => 'password-long',
             'password_confirmation' => 'password-long',
-        ])->assertRedirect(route('store.home'));
+        ])->assertRedirect(route('verification.notice'))
+            ->assertSessionHas('pending_email_verification', 'valid-phone@example.com');
 
         $this->assertDatabaseHas('users', [
             'email' => 'valid-phone@example.com',
             'phone' => $phone,
             'role' => 'customer',
+            'email_verified_at' => null,
         ]);
+
+        $user = User::where('email', 'valid-phone@example.com')->firstOrFail();
+        $this->assertTrue(Hash::check('password-long', $user->password));
+        Notification::assertSentTo($user, VerifyCustomerEmail::class);
     }
 
     public static function validIndonesianMobileNumbers(): array
@@ -90,6 +106,266 @@ class RoomstockFlowTest extends TestCase
             'ten digits' => ['0812345678'],
             'thirteen digits' => ['0812345678901'],
         ];
+    }
+
+    public function test_unverified_customer_login_is_redirected_to_verification_and_can_resend_email(): void
+    {
+        Notification::fake();
+        $user = User::factory()->unverified()->create([
+            'email' => 'unverified@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->post(route('login.submit'), [
+            'email' => $user->email,
+            'password' => 'password-long',
+        ])->assertRedirect(route('verification.notice'))
+            ->assertSessionHas('pending_email_verification', $user->email);
+
+        $this->get(route('cart.index'))->assertRedirect(route('login'));
+
+        $this->post(route('verification.send'))
+            ->assertRedirect()
+            ->assertSessionHas('status', 'Tautan verifikasi baru telah dikirim ke email Anda.');
+
+        Notification::assertSentTo($user, VerifyCustomerEmail::class);
+    }
+
+    public function test_verified_customer_can_login_using_email_with_different_letter_case(): void
+    {
+        $user = User::factory()->create([
+            'email' => 'verified@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->withSession(['url.intended' => route('admin.transfers.index')])
+            ->post(route('login.submit'), [
+                'email' => 'Verified@Example.com',
+                'password' => 'password-long',
+            ])
+            ->assertRedirect(route('store.home'))
+            ->assertSessionMissing('url.intended');
+
+        $this->assertAuthenticatedAs($user);
+    }
+
+    public function test_customer_can_request_and_complete_a_password_reset_by_email(): void
+    {
+        Notification::fake();
+        $user = User::factory()->create([
+            'email' => 'password-reset@example.com',
+            'password' => 'old-password',
+        ]);
+
+        $this->get(route('login'))
+            ->assertOk()
+            ->assertSee(route('password.request'), false);
+
+        $this->post(route('password.email'), [
+            'email' => 'Password-Reset@Example.com',
+        ])->assertRedirect()
+            ->assertSessionHas('success', 'Jika email tersebut terdaftar sebagai akun pelanggan, tautan reset akan dikirim.');
+
+        Notification::assertSentTo($user, ResetPassword::class);
+
+        $token = Password::broker()->createToken($user);
+        $this->post(route('password.update'), [
+            'token' => $token,
+            'email' => $user->email,
+            'password' => 'new-password',
+            'password_confirmation' => 'new-password',
+        ])->assertRedirect(route('login'))
+            ->assertSessionHas('success', 'Kata sandi berhasil diubah. Silakan masuk.');
+
+        $this->assertTrue(Hash::check('new-password', $user->fresh()->password));
+    }
+
+    public function test_public_password_reset_does_not_send_reset_links_to_staff_accounts(): void
+    {
+        Notification::fake();
+        $staff = User::factory()->create([
+            'email' => 'owner-reset@example.com',
+            'role' => 'owner',
+        ]);
+
+        $this->post(route('password.email'), [
+            'email' => $staff->email,
+        ])->assertSessionHas('success', 'Jika email tersebut terdaftar sebagai akun pelanggan, tautan reset akan dikirim.');
+
+        Notification::assertNotSentTo($staff, ResetPassword::class);
+    }
+
+    public function test_google_oauth_callback_creates_a_verified_customer_and_links_the_provider_id(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+            'services.google.redirect' => 'https://roomstock.test/masuk/google/callback',
+        ]);
+        $socialUser = SocialiteUser::fake([
+            'id' => 'google-user-42',
+            'name' => 'Google Customer',
+            'email' => 'google-customer@example.com',
+        ]);
+        $socialUser->user['email_verified'] = true;
+        $driver = \Mockery::mock(Provider::class);
+        $driver->shouldReceive('user')->once()->andReturn($socialUser);
+        Socialite::shouldReceive('driver')->once()->with('google')->andReturn($driver);
+
+        $this->withSession(['url.intended' => route('admin.transfers.index')])
+            ->get(route('social.callback', 'google'))
+            ->assertRedirect(route('store.home'))
+            ->assertSessionHas('success', 'Berhasil masuk dengan Google.')
+            ->assertSessionMissing('url.intended');
+
+        $user = User::where('email', 'google-customer@example.com')->firstOrFail();
+        $this->assertAuthenticatedAs($user);
+        $this->assertNotNull($user->email_verified_at);
+        $this->assertDatabaseHas('social_accounts', [
+            'user_id' => $user->id,
+            'provider' => 'google',
+            'provider_user_id' => 'google-user-42',
+        ]);
+    }
+
+    public function test_google_oauth_rejects_an_unverified_email_claim(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+            'services.google.redirect' => 'https://roomstock.test/masuk/google/callback',
+        ]);
+        $socialUser = SocialiteUser::fake([
+            'id' => 'google-unverified-42',
+            'name' => 'Unverified Customer',
+            'email' => 'unverified-google@example.com',
+        ]);
+        $driver = \Mockery::mock(Provider::class);
+        $driver->shouldReceive('user')->once()->andReturn($socialUser);
+        Socialite::shouldReceive('driver')->once()->with('google')->andReturn($driver);
+
+        $this->get(route('social.callback', 'google'))
+            ->assertRedirect(route('login'))
+            ->assertSessionHas('error', 'Penyedia login tidak mengonfirmasi email Anda. Silakan daftar atau masuk menggunakan email dan kata sandi.');
+
+        $this->assertDatabaseMissing('users', ['email' => 'unverified-google@example.com']);
+        $this->assertDatabaseCount('social_accounts', 0);
+    }
+
+    public function test_google_oauth_links_an_existing_customer_with_the_same_verified_email(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+            'services.google.redirect' => 'https://roomstock.test/masuk/google/callback',
+        ]);
+        $existing = User::factory()->create(['email' => 'existing-customer@example.com']);
+        $socialUser = SocialiteUser::fake([
+            'id' => 'google-existing-42',
+            'name' => 'Existing Customer',
+            'email' => $existing->email,
+        ]);
+        $socialUser->user['email_verified'] = true;
+        $driver = \Mockery::mock(Provider::class);
+        $driver->shouldReceive('user')->once()->andReturn($socialUser);
+        Socialite::shouldReceive('driver')->once()->with('google')->andReturn($driver);
+
+        $this->get(route('social.callback', 'google'))
+            ->assertRedirect(route('store.home'));
+
+        $this->assertAuthenticatedAs($existing);
+        $this->assertDatabaseCount('users', 1);
+        $this->assertDatabaseHas('social_accounts', [
+            'user_id' => $existing->id,
+            'provider' => 'google',
+            'provider_user_id' => 'google-existing-42',
+        ]);
+    }
+
+    public function test_social_login_cannot_authenticate_staff_accounts(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+            'services.google.redirect' => 'https://roomstock.test/masuk/google/callback',
+        ]);
+        $staff = User::factory()->create([
+            'email' => 'google-owner@example.com',
+            'role' => 'owner',
+        ]);
+        $socialUser = SocialiteUser::fake([
+            'id' => 'google-owner-42',
+            'name' => 'Roomstock Owner',
+            'email' => $staff->email,
+        ]);
+        $socialUser->user['email_verified'] = true;
+        $driver = \Mockery::mock(Provider::class);
+        $driver->shouldReceive('user')->once()->andReturn($socialUser);
+        Socialite::shouldReceive('driver')->once()->with('google')->andReturn($driver);
+
+        $this->get(route('social.callback', 'google'))
+            ->assertRedirect(route('login'))
+            ->assertSessionHas('error', 'Akun ini tidak dapat digunakan untuk login pelanggan.');
+
+        $this->assertGuest();
+        $this->assertDatabaseCount('social_accounts', 0);
+    }
+
+    public function test_login_page_shows_google_login_when_google_credentials_are_configured(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+        ]);
+
+        $this->get(route('login'))
+            ->assertOk()
+            ->assertSee(route('social.redirect', 'google'), false)
+            ->assertDontSee('Facebook')
+            ->assertDontSee('Apple');
+    }
+
+    public function test_google_login_redirects_to_the_real_google_authorization_endpoint(): void
+    {
+        config([
+            'services.google.client_id' => 'google-client',
+            'services.google.client_secret' => 'google-secret',
+            'services.google.redirect' => 'https://roomstock.test/masuk/google/callback',
+        ]);
+
+        $response = $this->get(route('social.redirect', 'google'))->assertRedirect();
+        $this->assertStringContainsString('accounts.google.com', (string) $response->headers->get('Location'));
+
+        $this->get('/masuk/facebook')->assertNotFound();
+        $this->get('/masuk/apple')->assertNotFound();
+    }
+
+    public function test_signed_verification_link_marks_customer_email_as_verified(): void
+    {
+        $user = User::factory()->unverified()->create();
+        $verificationUrl = URL::temporarySignedRoute(
+            'verification.verify',
+            now()->addMinutes(30),
+            ['id' => $user->id, 'hash' => sha1($user->email)]
+        );
+
+        $this->get($verificationUrl)->assertRedirect(route('login'));
+
+        $this->assertNotNull($user->fresh()->email_verified_at);
+    }
+
+    public function test_signed_verification_link_cannot_verify_a_different_email_hash(): void
+    {
+        $user = User::factory()->unverified()->create();
+        $verificationUrl = URL::temporarySignedRoute(
+            'verification.verify',
+            now()->addMinutes(30),
+            ['id' => $user->id, 'hash' => sha1('someone-else@example.com')]
+        );
+
+        $this->get($verificationUrl)->assertForbidden();
+
+        $this->assertNull($user->fresh()->email_verified_at);
     }
 
     #[DataProvider('manualPaymentMethods')]
@@ -799,6 +1075,58 @@ class RoomstockFlowTest extends TestCase
             'password' => 'password-long',
         ]);
         $this->actingAs($otherCustomer)->get(route('orders.qris', $order))->assertNotFound();
+    }
+
+    public function test_admin_payment_proofs_are_private_and_not_cacheable(): void
+    {
+        Storage::fake('local');
+        $proofPath = 'payment-proofs/payment-proof.png';
+        Storage::disk('local')->put(
+            $proofPath,
+            base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=')
+        );
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $customer = User::create([
+            'name' => 'Proof Customer',
+            'email' => 'proof-customer@example.com',
+            'password' => 'password-long',
+        ]);
+        $order = CustomerOrder::create([
+            'order_number' => 'RS-PROOF-001',
+            'user_id' => $customer->id,
+            'branch_id' => $branch->id,
+            'status' => 'payment_review',
+            'fulfillment_method' => 'pickup',
+            'recipient_name' => $customer->name,
+            'recipient_phone' => '08123456789',
+            'subtotal' => 100000,
+            'shipping_fee' => 0,
+            'discount_amount' => 0,
+            'total' => 100000,
+        ]);
+        $payment = Payment::create([
+            'order_id' => $order->id,
+            'method' => 'bank_transfer',
+            'provider' => 'manual',
+            'amount' => 100000,
+            'status' => 'under_review',
+            'proof_path' => $proofPath,
+        ]);
+        $owner = User::create([
+            'name' => 'Proof Owner',
+            'email' => 'proof-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $response = $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.payments.proof', $payment))
+            ->assertOk();
+
+        $this->assertSame('nosniff', $response->headers->get('X-Content-Type-Options'));
+        $cacheControl = (string) $response->headers->get('Cache-Control');
+        $this->assertStringContainsString('private', $cacheControl);
+        $this->assertStringContainsString('no-store', $cacheControl);
     }
 
     public function test_midtrans_qris_checkout_does_not_require_a_static_branch_qr_code(): void
@@ -1789,7 +2117,7 @@ class RoomstockFlowTest extends TestCase
         ]);
     }
 
-    public function test_roomstock_seeder_creates_the_fashion_catalog_and_store_locations(): void
+    public function test_roomstock_seeder_creates_system_data_without_demo_products_or_vouchers(): void
     {
         $this->seed();
 
@@ -1798,23 +2126,20 @@ class RoomstockFlowTest extends TestCase
         $response->assertOk()
             ->assertSee('Toko fashion sehari-hari')
             ->assertSee(asset('images/roomstock-logo.png'), false)
-            ->assertSee('Jambi Heritage Boxy Tee 240gsm')
+            ->assertSee('Belum ada produk')
             ->assertSee('Olahraga')
             ->assertDontSee('Portal staf')
             ->assertDontSee('CURATED STREETWEAR')
-            ->assertDontSee('Roomstock Women')
-            ->assertDontSee('Roomstock Active')
             ->assertDontSee('Furniture &amp; Home Living');
         $this->get(route('login'))
             ->assertOk()
             ->assertDontSee(route('admin.login'), false);
         $this->get(route('admin.login'))->assertOk()->assertSee('verifikasi ke email');
         $this->get(route('store.about'))->assertOk()->assertSee('118K+');
-        $this->get(route('store.product', 'jambi-heritage-boxy-tee-240gsm'))
-            ->assertOk()
-            ->assertSee(asset('images/products/product-boxy-tee.jpg'), false)
-            ->assertDontSee('RS-MNS-011-L');
-        $this->assertDatabaseCount('products', 8);
+        $this->assertDatabaseCount('products', 0);
+        $this->assertDatabaseCount('product_variants', 0);
+        $this->assertDatabaseCount('inventories', 0);
+        $this->assertDatabaseCount('vouchers', 0);
         $this->assertDatabaseHas('categories', ['name' => 'Pria', 'slug' => 'pria', 'is_active' => true]);
         $this->assertDatabaseHas('branches', [
             'code' => 'HANDIL',
@@ -1962,12 +2287,34 @@ class RoomstockFlowTest extends TestCase
 
     public function test_catalog_filters_by_category_and_available_branch_stock(): void
     {
-        $this->seed();
-        $handil = Branch::where('code', 'HANDIL')->firstOrFail();
-        $sneakers = Product::where('slug', 'urban-runner-velocity-sneakers')->firstOrFail();
-        Inventory::where('branch_id', $handil->id)
-            ->whereIn('product_variant_id', $sneakers->variants()->select('id'))
-            ->update(['qty_on_hand' => 0]);
+        $handil = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $sportsCategory = Category::create(['name' => 'Olahraga', 'slug' => 'olahraga']);
+        $mensCategory = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $products = [
+            ['name' => 'Dry-Fit Training Performance Tee', 'slug' => 'dry-fit-training-tee', 'category' => $sportsCategory, 'sku' => 'RS-TRAINING', 'stock' => 5],
+            ['name' => 'Urban Runner Velocity Sneakers', 'slug' => 'urban-runner-sneakers', 'category' => $sportsCategory, 'sku' => 'RS-SNEAKERS', 'stock' => 0],
+            ['name' => 'Jelutung Heavyweight Work Jacket', 'slug' => 'jelutung-work-jacket', 'category' => $mensCategory, 'sku' => 'RS-JACKET', 'stock' => 10],
+        ];
+
+        foreach ($products as $item) {
+            $product = Product::create([
+                'category_id' => $item['category']->id,
+                'name' => $item['name'],
+                'slug' => $item['slug'],
+                'price' => 100000,
+            ]);
+            $variant = ProductVariant::create([
+                'product_id' => $product->id,
+                'sku' => $item['sku'],
+                'size' => 'M',
+                'cost_price' => 50000,
+            ]);
+            Inventory::create([
+                'branch_id' => $handil->id,
+                'product_variant_id' => $variant->id,
+                'qty_on_hand' => $item['stock'],
+            ]);
+        }
 
         $response = $this->get(route('store.catalog', [
             'category' => 'olahraga',
@@ -1979,6 +2326,44 @@ class RoomstockFlowTest extends TestCase
             ->assertSee('Dry-Fit Training Performance Tee')
             ->assertDontSee('Urban Runner Velocity Sneakers')
             ->assertDontSee('Jelutung Heavyweight Work Jacket');
+    }
+
+    public function test_customers_can_filter_products_by_multiple_categories(): void
+    {
+        $women = Category::create(['name' => 'Wanita', 'slug' => 'wanita']);
+        $sports = Category::create(['name' => 'Olahraga', 'slug' => 'olahraga']);
+        $men = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $dualCategoryProduct = Product::create([
+            'category_id' => $women->id,
+            'name' => 'Women Sports Jacket',
+            'slug' => 'women-sports-jacket',
+            'price' => 250000,
+        ]);
+        $dualCategoryProduct->categories()->sync([$women->id, $sports->id]);
+        Product::create([
+            'category_id' => $women->id,
+            'name' => 'Women Only Shirt',
+            'slug' => 'women-only-shirt',
+            'price' => 150000,
+        ]);
+        Product::create([
+            'category_id' => $men->id,
+            'name' => 'Men Only Shirt',
+            'slug' => 'men-only-shirt',
+            'price' => 150000,
+        ]);
+
+        $this->get(route('store.catalog', ['categories' => ['wanita', 'olahraga']]))
+            ->assertOk()
+            ->assertSee('Women Sports Jacket')
+            ->assertSee('Women Only Shirt')
+            ->assertDontSee('Men Only Shirt')
+            ->assertSee('Olahraga · Wanita')
+            ->assertSee('name="categories[]"', false);
+
+        $this->get(route('store.product', $dualCategoryProduct->slug))
+            ->assertOk()
+            ->assertSee('Wanita · Olahraga');
     }
 
     /**

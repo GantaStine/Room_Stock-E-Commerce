@@ -9,10 +9,15 @@ use App\Models\Inventory;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Models\StockMovement;
 use App\Models\StockTransfer;
 use App\Models\StockTransferItem;
 use App\Models\User;
+use App\Notifications\VerifyCustomerEmail;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
 class AdminOperationsTest extends TestCase
@@ -68,6 +73,365 @@ class AdminOperationsTest extends TestCase
             ->assertOk()
             ->assertSee('Kelola akses akun pelanggan.')
             ->assertSee('Pelanggan');
+    }
+
+    public function test_product_form_supports_size_profiles_and_branch_stock_search(): void
+    {
+        Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'product-form-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.products.index'))
+            ->assertOk()
+            ->assertSee('Pakaian — XS sampai XXL')
+            ->assertSee('Sepatu — nomor')
+            ->assertSee('Aksesori — All Size')
+            ->assertSee('SKU dibuat otomatis')
+            ->assertSee('name="category_ids[]"', false)
+            ->assertSee('pilih satu atau lebih');
+
+        $this->get(route('admin.stock.index'))
+            ->assertOk()
+            ->assertSee('name="q"', false)
+            ->assertSee('Cari berdasarkan produk, merek, SKU, ukuran, atau warna');
+    }
+
+    public function test_owner_can_create_product_with_generated_size_and_color_skus(): void
+    {
+        Storage::fake('public');
+        $handil = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $arizona = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Olahraga', 'slug' => 'olahraga']);
+        $womenCategory = Category::create(['name' => 'Wanita', 'slug' => 'wanita']);
+        $accessoriesCategory = Category::create(['name' => 'Aksesoris', 'slug' => 'aksesoris']);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'bulk-product-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+        $variants = [];
+        foreach (['42', '43'] as $size) {
+            foreach (['Hitam', 'Biru'] as $color) {
+                $variants[] = ['size' => $size, 'color' => $color];
+            }
+        }
+        $imageContent = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/r4UAAAAASUVORK5CYII=');
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->post(route('admin.products.store'), [
+                'name' => 'Classic Runner',
+                'category_ids' => [$category->id, $womenCategory->id],
+                'brand' => 'Vans',
+                'price' => 250000,
+                'sku_prefix' => 'VANS-01',
+                'sizes' => '42, 43',
+                'colors' => 'Hitam, Biru',
+                'variants' => $variants,
+                'cost_price' => 150000,
+                'images' => [
+                    0 => UploadedFile::fake()->createWithContent('classic-runner-black.png', $imageContent),
+                    1 => UploadedFile::fake()->createWithContent('classic-runner-blue.png', $imageContent),
+                ],
+            ])
+            ->assertRedirect(route('admin.products.index').'#produk-terkelola')
+            ->assertSessionHasNoErrors();
+
+        $product = Product::where('name', 'Classic Runner')->firstOrFail();
+        $this->assertSame(
+            [$category->id, $womenCategory->id],
+            $product->categories()->orderBy('categories.id')->pluck('categories.id')->all()
+        );
+        $this->assertSame($category->id, $product->category_id);
+        $this->assertCount(2, $product->gallery_images);
+        foreach ($product->gallery_images as $image) {
+            $this->assertArrayHasKey('path', $image);
+            Storage::disk('public')->assertExists($image['path']);
+        }
+        $this->assertDatabaseCount('product_variants', 4);
+        $this->assertDatabaseHas('product_variants', [
+            'product_id' => $product->id,
+            'sku' => 'VANS-01-42-HITAM',
+            'size' => '42',
+            'color' => 'Hitam',
+            'cost_price' => 150000,
+        ]);
+        $this->assertDatabaseCount('inventories', 8);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $handil->id,
+            'qty_on_hand' => 0,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'branch_id' => $arizona->id,
+            'qty_on_hand' => 0,
+        ]);
+
+        $this->get(route('admin.products.index'))
+            ->assertOk()
+            ->assertSee('Foto 1')
+            ->assertSee('Hapus semua foto produk tersimpan');
+        $this->get(route('store.product', $product->slug))
+            ->assertOk()
+            ->assertSee('css/roomstock.css?v=', false)
+            ->assertSee('Pilih ukuran')
+            ->assertSee('data-gallery-next', false)
+            ->assertSee('id="product-color"', false)
+            ->assertDontSee('data-gallery-color', false)
+            ->assertDontSee('data-product-color-option', false);
+        $this->get(route('store.catalog'))
+            ->assertOk()
+            ->assertSee('Classic Runner')
+            ->assertDontSee('42 · Hitam')
+            ->assertSee('name="categories[]"', false);
+
+        $this->from(route('admin.products.index'))
+            ->patch(route('admin.products.update', $product), [
+            'category_ids' => [$womenCategory->id, $accessoriesCategory->id],
+            'name' => $product->name,
+            'price' => $product->price,
+            'is_active' => true,
+            ])->assertRedirect(route('admin.products.index').'#produk-'.$product->id)
+            ->assertSessionHasNoErrors();
+
+        $product->refresh();
+        $this->assertSame(
+            [$womenCategory->id, $accessoriesCategory->id],
+            $product->categories()->orderBy('categories.id')->pluck('categories.id')->all()
+        );
+        $this->assertSame($womenCategory->id, $product->category_id);
+        $this->from(route('admin.categories.index'))
+            ->delete(route('admin.categories.destroy', $accessoriesCategory))
+            ->assertSessionHas('error');
+        $this->assertModelExists($accessoriesCategory);
+    }
+
+    public function test_bulk_variant_creation_rejects_existing_skus_without_partial_saves(): void
+    {
+        Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Classic Tee',
+            'slug' => 'classic-tee-bulk-variants',
+            'brand' => 'Roomstock',
+            'price' => 150000,
+        ]);
+        ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'TEE-01-M-HITAM',
+            'size' => 'M',
+            'color' => 'Hitam',
+            'cost_price' => 80000,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'bulk-variant-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->post(route('admin.products.variants.bulk-store', $product), [
+                'sku_prefix' => 'TEE-01',
+                'sizes' => 'M, L',
+                'colors' => 'Hitam',
+                'variants' => [
+                    ['size' => 'M', 'color' => 'Hitam'],
+                    ['size' => 'L', 'color' => 'Hitam'],
+                ],
+                'cost_price' => 80000,
+            ])
+            ->assertRedirect(route('admin.products.index'))
+            ->assertSessionHasErrors('sku_prefix');
+
+        $this->assertDatabaseCount('product_variants', 1);
+        $this->assertDatabaseCount('inventories', 0);
+    }
+
+    public function test_stock_search_filters_by_sku_and_selected_branch(): void
+    {
+        $handil = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $arizona = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Olahraga', 'slug' => 'olahraga']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Classic Runner',
+            'slug' => 'classic-runner-stock-search',
+            'brand' => 'Vans',
+            'price' => 250000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'VANS-01-42-BIRU',
+            'size' => '42',
+            'color' => 'Biru',
+            'cost_price' => 150000,
+        ]);
+        foreach ([$handil, $arizona] as $branch) {
+            Inventory::create([
+                'branch_id' => $branch->id,
+                'product_variant_id' => $variant->id,
+                'qty_on_hand' => 3,
+            ]);
+        }
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'stock-search-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.stock.index', ['q' => 'VANS-01-42', 'branch_id' => $handil->id]))
+            ->assertOk()
+            ->assertSee('VANS-01-42-BIRU')
+            ->assertSee('Biru')
+            ->assertSee('Handil')
+            ->assertDontSee('<td>Arizona</td>', false);
+    }
+
+    public function test_owner_can_permanently_delete_a_product_without_stock_or_history(): void
+    {
+        Storage::fake('public');
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Aksesoris', 'slug' => 'aksesoris']);
+        $imagePath = 'products/unused-product.jpg';
+        Storage::disk('public')->put($imagePath, 'image');
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Unused Product',
+            'slug' => 'unused-product-delete-test',
+            'price' => 10000,
+            'image_path' => $imagePath,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'UNUSED-PRODUCT-OS',
+            'size' => 'All Size',
+            'cost_price' => 5000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'product-delete-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->delete(route('admin.products.destroy', $product))
+            ->assertRedirect(route('admin.products.index').'#produk-terkelola');
+
+        $this->assertDatabaseMissing('products', ['id' => $product->id]);
+        $this->assertDatabaseMissing('product_variants', ['id' => $variant->id]);
+        $this->assertDatabaseMissing('inventories', ['product_variant_id' => $variant->id]);
+        Storage::disk('public')->assertMissing($imagePath);
+    }
+
+    public function test_owner_can_permanently_delete_a_sku_without_stock_or_history(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Aksesoris', 'slug' => 'aksesoris']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Unused Accessory',
+            'slug' => 'unused-accessory-sku-delete-test',
+            'price' => 10000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'UNUSED-ACCESSORY-OS',
+            'size' => 'All Size',
+            'cost_price' => 5000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'sku-delete-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->delete(route('admin.variants.destroy', $variant))
+            ->assertRedirect(route('admin.products.index').'#produk-'.$product->id)
+            ->assertSessionHas('success', 'SKU berhasil dihapus.');
+
+        $this->assertDatabaseMissing('product_variants', ['id' => $variant->id]);
+        $this->assertDatabaseMissing('inventories', ['product_variant_id' => $variant->id]);
+    }
+
+    public function test_delete_requests_preserve_sku_and_product_with_existing_stock(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Olahraga', 'slug' => 'olahraga']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Stocked Runner',
+            'slug' => 'stocked-runner-delete-test',
+            'price' => 100000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'STOCKED-RUNNER-42',
+            'size' => '42',
+            'cost_price' => 60000,
+        ]);
+        Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 2,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'stocked-delete-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.products.index'))
+            ->delete(route('admin.variants.destroy', $variant))
+            ->assertRedirect(route('admin.products.index').'#sku-'.$variant->id)
+            ->assertSessionHas('success', 'SKU memiliki stok atau riwayat, jadi SKU dinonaktifkan agar catatan lama tetap aman.');
+
+        $this->assertDatabaseHas('product_variants', [
+            'id' => $variant->id,
+            'is_active' => false,
+        ]);
+        $this->get(route('admin.stock.index'))
+            ->assertOk()
+            ->assertDontSee($variant->sku);
+
+        $this->from(route('admin.products.index'))
+            ->delete(route('admin.products.destroy', $product))
+            ->assertRedirect()
+            ->assertSessionHas('success', 'Produk memiliki stok atau riwayat transaksi, jadi produk diarsipkan agar catatan lama tetap aman.');
+
+        $this->assertSoftDeleted('products', ['id' => $product->id]);
+        $this->assertDatabaseHas('inventories', [
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 2,
+        ]);
+        $this->get(route('admin.stock.index'))
+            ->assertOk()
+            ->assertDontSee($variant->sku);
     }
 
     public function test_admin_order_list_shows_product_names_skus_and_variant_details(): void
@@ -280,6 +644,345 @@ class AdminOperationsTest extends TestCase
             'quantity' => -2,
             'notes' => null,
         ]);
+    }
+
+    public function test_owner_can_save_multiple_stock_adjustments_and_reasons_together(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Sepatu', 'slug' => 'sepatu']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Bulk Stock Runner',
+            'slug' => 'bulk-stock-runner-test',
+            'price' => 100000,
+        ]);
+        $firstVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'BULK-STOCK-41',
+            'size' => '41',
+            'cost_price' => 50000,
+        ]);
+        $secondVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'BULK-STOCK-42',
+            'size' => '42',
+            'cost_price' => 50000,
+        ]);
+        $firstInventory = Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $firstVariant->id,
+            'qty_on_hand' => 6,
+            'qty_reserved' => 1,
+        ]);
+        $secondInventory = Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $secondVariant->id,
+            'qty_on_hand' => 0,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'bulk-stock-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.stock.index'))
+            ->assertOk()
+            ->assertSee(route('admin.inventory.bulk-adjust'), false)
+            ->assertSee('Simpan semua penyesuaian')
+            ->assertSee('adjustments[0][quantity]', false)
+            ->assertSee('adjustments[1][quantity]', false);
+
+        $this->from(route('admin.stock.index'))
+            ->post(route('admin.inventory.bulk-adjust'), [
+                'adjustments' => [
+                    [
+                        'inventory_id' => $firstInventory->id,
+                        'quantity' => -2,
+                        'notes' => 'Koreksi hitung fisik',
+                    ],
+                    [
+                        'inventory_id' => $secondInventory->id,
+                        'quantity' => 5,
+                        'notes' => 'Stok masuk',
+                    ],
+                ],
+            ])
+            ->assertRedirect(route('admin.stock.index'))
+            ->assertSessionHas('success', '2 penyesuaian stok berhasil disimpan dan dicatat pada riwayat.');
+
+        $this->assertDatabaseHas('inventories', [
+            'id' => $firstInventory->id,
+            'qty_on_hand' => 4,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'id' => $secondInventory->id,
+            'qty_on_hand' => 5,
+        ]);
+        $this->assertDatabaseHas('stock_movements', [
+            'product_variant_id' => $firstVariant->id,
+            'quantity' => -2,
+            'notes' => 'Koreksi hitung fisik',
+        ]);
+        $this->assertDatabaseHas('stock_movements', [
+            'product_variant_id' => $secondVariant->id,
+            'quantity' => 5,
+            'notes' => 'Stok masuk',
+        ]);
+    }
+
+    public function test_owner_can_distribute_a_total_stock_quantity_across_variants_and_branches(): void
+    {
+        $handil = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $arizona = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Sepatu', 'slug' => 'sepatu']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Distributed Stock Runner',
+            'slug' => 'distributed-stock-runner-test',
+            'price' => 100000,
+        ]);
+        $firstVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'DISTRIBUTED-STOCK-41',
+            'size' => '41',
+            'cost_price' => 50000,
+        ]);
+        $secondVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'DISTRIBUTED-STOCK-42',
+            'size' => '42',
+            'cost_price' => 50000,
+        ]);
+        foreach ([$handil, $arizona] as $branch) {
+            foreach ([$firstVariant, $secondVariant] as $variant) {
+                Inventory::create([
+                    'branch_id' => $branch->id,
+                    'product_variant_id' => $variant->id,
+                ]);
+            }
+        }
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'distributed-stock-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->get(route('admin.stock.index'))
+            ->assertOk()
+            ->assertSee(route('admin.inventory.distribute'), false)
+            ->assertSee('name="total_quantity"', false)
+            ->assertSee('name="branch_ids[]"', false)
+            ->assertSee('Semua produk aktif')
+            ->assertSee('adjustments[0][quantity]', false)
+            ->assertSee('Simpan semua penyesuaian');
+
+        $this->from(route('admin.stock.index'))
+            ->post(route('admin.inventory.distribute'), [
+                'product_id' => $product->id,
+                'branch_ids' => [$handil->id, $arizona->id],
+                'total_quantity' => 11,
+                'notes' => 'Penerimaan barang',
+            ])
+            ->assertRedirect(route('admin.stock.index'))
+            ->assertSessionHas('success', '11 unit stok berhasil dibagi ke 4 kombinasi ukuran/warna dan cabang.');
+
+        $this->assertSame([3, 3, 3, 2], StockMovement::orderBy('branch_id')
+            ->orderBy('product_variant_id')
+            ->pluck('quantity')
+            ->all());
+        $this->assertSame(11, (int) StockMovement::sum('quantity'));
+        $this->assertDatabaseCount('inventories', 4);
+    }
+
+    public function test_owner_can_distribute_one_grand_total_across_all_active_products(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Pria', 'slug' => 'pria']);
+        $firstProduct = Product::create([
+            'category_id' => $category->id,
+            'name' => 'First Bulk Product',
+            'slug' => 'first-bulk-product-test',
+            'price' => 100000,
+        ]);
+        $secondProduct = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Second Bulk Product',
+            'slug' => 'second-bulk-product-test',
+            'price' => 100000,
+        ]);
+        $inactiveProduct = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Inactive Bulk Product',
+            'slug' => 'inactive-bulk-product-test',
+            'price' => 100000,
+            'is_active' => false,
+        ]);
+        $variants = [];
+        foreach ([
+            [$firstProduct, 'ALL-PRODUCT-FIRST'],
+            [$secondProduct, 'ALL-PRODUCT-SECOND'],
+            [$inactiveProduct, 'ALL-PRODUCT-INACTIVE'],
+        ] as [$product, $sku]) {
+            $variant = ProductVariant::create([
+                'product_id' => $product->id,
+                'sku' => $sku,
+                'size' => 'All Size',
+                'cost_price' => 50000,
+            ]);
+            Inventory::create([
+                'branch_id' => $branch->id,
+                'product_variant_id' => $variant->id,
+            ]);
+            $variants[$sku] = $variant;
+        }
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'all-products-stock-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.stock.index'))
+            ->post(route('admin.inventory.distribute'), [
+                'product_id' => 'all',
+                'branch_ids' => [$branch->id],
+                'total_quantity' => 3,
+            ])
+            ->assertRedirect(route('admin.stock.index'))
+            ->assertSessionHas('success', '3 unit stok berhasil dibagi ke 2 kombinasi ukuran/warna dan cabang untuk semua produk aktif.');
+
+        $this->assertSame([2, 1], StockMovement::orderBy('product_variant_id')->pluck('quantity')->all());
+        $this->assertSame(3, (int) StockMovement::sum('quantity'));
+        $this->assertDatabaseHas('inventories', [
+            'product_variant_id' => $variants['ALL-PRODUCT-FIRST']->id,
+            'qty_on_hand' => 2,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'product_variant_id' => $variants['ALL-PRODUCT-SECOND']->id,
+            'qty_on_hand' => 1,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'product_variant_id' => $variants['ALL-PRODUCT-INACTIVE']->id,
+            'qty_on_hand' => 0,
+        ]);
+    }
+
+    public function test_bulk_stock_adjustments_roll_back_all_rows_if_one_would_underflow_reserved_stock(): void
+    {
+        $branch = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Sepatu', 'slug' => 'sepatu']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Atomic Stock Runner',
+            'slug' => 'atomic-stock-runner-test',
+            'price' => 100000,
+        ]);
+        $firstVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'ATOMIC-STOCK-41',
+            'size' => '41',
+            'cost_price' => 50000,
+        ]);
+        $secondVariant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'ATOMIC-STOCK-42',
+            'size' => '42',
+            'cost_price' => 50000,
+        ]);
+        $firstInventory = Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $firstVariant->id,
+            'qty_on_hand' => 6,
+        ]);
+        $secondInventory = Inventory::create([
+            'branch_id' => $branch->id,
+            'product_variant_id' => $secondVariant->id,
+            'qty_on_hand' => 3,
+            'qty_reserved' => 3,
+        ]);
+        $owner = User::create([
+            'name' => 'Roomstock Owner',
+            'email' => 'atomic-stock-owner@example.com',
+            'password' => 'password-long',
+            'role' => 'owner',
+        ]);
+
+        $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
+            ->from(route('admin.stock.index'))
+            ->post(route('admin.inventory.bulk-adjust'), [
+                'adjustments' => [
+                    ['inventory_id' => $firstInventory->id, 'quantity' => 2],
+                    ['inventory_id' => $secondInventory->id, 'quantity' => -1],
+                ],
+            ])
+            ->assertRedirect(route('admin.stock.index'))
+            ->assertSessionHasErrors('adjustments.1.quantity');
+
+        $this->assertDatabaseHas('inventories', [
+            'id' => $firstInventory->id,
+            'qty_on_hand' => 6,
+        ]);
+        $this->assertDatabaseHas('inventories', [
+            'id' => $secondInventory->id,
+            'qty_on_hand' => 3,
+        ]);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    public function test_branch_staff_cannot_bulk_adjust_inventory_from_another_branch(): void
+    {
+        $handil = Branch::create(['code' => 'HANDIL', 'name' => 'Handil', 'address' => 'Jambi']);
+        $arizona = Branch::create(['code' => 'ARIZONA', 'name' => 'Arizona', 'address' => 'Jambi']);
+        $category = Category::create(['name' => 'Sepatu', 'slug' => 'sepatu']);
+        $product = Product::create([
+            'category_id' => $category->id,
+            'name' => 'Branch Stock Runner',
+            'slug' => 'branch-stock-runner-test',
+            'price' => 100000,
+        ]);
+        $variant = ProductVariant::create([
+            'product_id' => $product->id,
+            'sku' => 'BRANCH-STOCK-41',
+            'size' => '41',
+            'cost_price' => 50000,
+        ]);
+        $inventory = Inventory::create([
+            'branch_id' => $arizona->id,
+            'product_variant_id' => $variant->id,
+            'qty_on_hand' => 4,
+        ]);
+        $staff = User::create([
+            'name' => 'Admin Handil',
+            'email' => 'bulk-stock-branch-staff@example.com',
+            'password' => 'password-long',
+            'role' => 'branch_admin',
+            'branch_id' => $handil->id,
+        ]);
+
+        $this->actingAs($staff)->withSession(['admin_otp_verified' => true])
+            ->post(route('admin.inventory.bulk-adjust'), [
+                'adjustments' => [
+                    ['inventory_id' => $inventory->id, 'quantity' => -1],
+                ],
+            ])
+            ->assertForbidden();
+
+        $this->post(route('admin.inventory.distribute'), [
+            'product_id' => $product->id,
+            'branch_ids' => [$arizona->id],
+            'total_quantity' => 10,
+        ])->assertForbidden();
+
+        $this->assertDatabaseHas('inventories', [
+            'id' => $inventory->id,
+            'qty_on_hand' => 4,
+        ]);
+        $this->assertDatabaseCount('stock_movements', 0);
     }
 
     public function test_owner_transfer_sends_immediately_while_branch_transfer_requires_approval_and_confirmation(): void
@@ -527,8 +1230,8 @@ class AdminOperationsTest extends TestCase
         $this->actingAs($owner)->withSession(['admin_otp_verified' => true])
             ->get(route('admin.stock.index'))
             ->assertOk()
-            ->assertSee($variant->sku)
-            ->assertSee('Produk diarsipkan');
+            ->assertDontSee($variant->sku)
+            ->assertSee('Belum ada data stok.');
 
         $this->get(route('admin.transfers.index'))
             ->assertOk()
@@ -726,6 +1429,55 @@ class AdminOperationsTest extends TestCase
             'id' => $customer->id,
             'address' => $address,
         ]);
+    }
+
+    public function test_customer_must_confirm_password_before_changing_email(): void
+    {
+        $customer = User::factory()->create([
+            'email' => 'profile-email-customer@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->actingAs($customer)
+            ->from(route('profile.edit'))
+            ->patch(route('profile.update'), [
+                'name' => $customer->name,
+                'email' => 'new-email@example.com',
+            ])
+            ->assertRedirect(route('profile.edit'))
+            ->assertSessionHasErrors('current_password');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $customer->id,
+            'email' => 'profile-email-customer@example.com',
+        ]);
+    }
+
+    public function test_customer_email_change_requires_reverification_and_ends_the_current_session(): void
+    {
+        Notification::fake();
+        $customer = User::factory()->create([
+            'email' => 'profile-email-customer@example.com',
+            'password' => 'password-long',
+        ]);
+
+        $this->actingAs($customer)
+            ->patch(route('profile.update'), [
+                'name' => $customer->name,
+                'email' => 'New-Email@Example.com',
+                'current_password' => 'password-long',
+            ])
+            ->assertRedirect(route('verification.notice'))
+            ->assertSessionHas('pending_email_verification', 'new-email@example.com')
+            ->assertSessionHas('status', 'Email baru harus diverifikasi sebelum akun dapat digunakan kembali.');
+
+        $this->assertGuest();
+        $this->assertDatabaseHas('users', [
+            'id' => $customer->id,
+            'email' => 'new-email@example.com',
+            'email_verified_at' => null,
+        ]);
+        Notification::assertSentTo($customer->fresh(), VerifyCustomerEmail::class);
     }
 
     public function test_branch_admin_cannot_open_owner_only_pages_or_manage_customers(): void

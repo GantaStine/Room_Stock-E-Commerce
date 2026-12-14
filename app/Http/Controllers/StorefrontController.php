@@ -13,6 +13,8 @@ use App\Rules\IndonesianMobileNumber;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
@@ -20,7 +22,7 @@ class StorefrontController extends Controller
 {
     public function home(): View
     {
-        $branches = Branch::with(['inventories.variant.product.category'])
+        $branches = Branch::with(['inventories.variant.product.categories'])
             ->where('is_active', true)
             ->orderBy('id')
             ->get();
@@ -30,14 +32,14 @@ class StorefrontController extends Controller
                 $branch->inventories
                     ->filter(fn ($inventory) => $inventory->variant?->is_active
                         && $inventory->variant?->product?->is_active
-                        && $inventory->variant?->product?->category?->is_active)
+                        && $inventory->variant?->product?->hasActiveCategory())
                     ->sum(fn ($inventory) => $inventory->qty_available)
             );
         }
 
         return view('guest.home', [
-            'products' => Product::with(['category', 'variants.inventories.branch'])
-                ->where('is_active', true)->whereHas('category', fn ($query) => $query->where('is_active', true))
+            'products' => Product::with(['category', 'categories', 'variants.inventories.branch'])
+                ->where('is_active', true)->whereHas('categories', fn ($query) => $query->where('is_active', true))
                 ->latest()->take(8)->get(),
             'categories' => Category::where('is_active', true)->orderBy('id')->get(),
             'branches' => $branches,
@@ -48,20 +50,29 @@ class StorefrontController extends Controller
     {
         $filters = $request->validate([
             'q' => ['nullable', 'string', 'max:120'],
-            'category' => ['nullable', 'string', 'max:80'],
+            'category' => ['nullable', 'string', 'max:80', Rule::exists('categories', 'slug')->where('is_active', true)],
+            'categories' => ['sometimes', 'array', 'max:20'],
+            'categories.*' => ['required', 'string', 'max:80', 'distinct', Rule::exists('categories', 'slug')->where('is_active', true)],
             'branch' => ['nullable', 'exists:branches,id'],
             'sort' => ['nullable', 'in:featured,price-asc,price-desc,stock-desc'],
         ]);
+        $selectedCategories = array_values(array_unique(array_merge(
+            $filters['categories'] ?? [],
+            filled($filters['category'] ?? null) ? [$filters['category']] : [],
+        )));
         $sort = $filters['sort'] ?? 'featured';
-        $products = Product::with(['category', 'variants.inventories.branch'])
+        $products = Product::with(['category', 'categories', 'variants.inventories.branch'])
             ->where('is_active', true)
-            ->whereHas('category', fn ($query) => $query->where('is_active', true))
+            ->whereHas('categories', fn ($query) => $query->where('is_active', true))
             ->when($request->filled('q'), fn ($query) => $query->where(function ($query) use ($filters): void {
                 $query->where('name', 'like', '%'.$filters['q'].'%')
                     ->orWhere('brand', 'like', '%'.$filters['q'].'%')
                     ->orWhereHas('variants', fn ($variants) => $variants->where('sku', 'like', '%'.$filters['q'].'%'));
             }))
-            ->when($request->filled('category'), fn ($query) => $query->whereHas('category', fn ($category) => $category->where('slug', $filters['category'])))
+            ->when($selectedCategories !== [], fn ($query) => $query->whereHas(
+                'categories',
+                fn ($category) => $category->where('is_active', true)->whereIn('slug', $selectedCategories)
+            ))
             ->when($request->filled('branch'), fn ($query) => $query->whereHas(
                 'variants.inventories',
                 fn ($inventory) => $inventory->where('branch_id', $filters['branch'])->whereRaw('qty_on_hand > qty_reserved')
@@ -78,11 +89,14 @@ class StorefrontController extends Controller
             ->when($sort === 'featured', fn ($query) => $query->latest())
             ->paginate(12)
             ->withQueryString();
+        $categories = Category::where('is_active', true)->orderBy('name')->get();
 
         return view('guest.catalog', [
             'products' => $products,
-            'categories' => Category::where('is_active', true)->orderBy('id')->get(),
+            'categories' => $categories,
             'branches' => Branch::where('is_active', true)->orderBy('id')->get(),
+            'selectedCategories' => $selectedCategories,
+            'selectedCategoryNames' => $categories->whereIn('slug', $selectedCategories)->pluck('name')->all(),
         ]);
     }
 
@@ -95,8 +109,8 @@ class StorefrontController extends Controller
 
     public function product(Product $product): View
     {
-        abort_unless($product->is_active && $product->category()->where('is_active', true)->exists(), 404);
-        $product->load(['category', 'variants.inventories.branch', 'reviews.user']);
+        abort_unless($product->is_active && $product->hasActiveCategory(), 404);
+        $product->load(['category', 'categories', 'variants.inventories.branch', 'reviews.user']);
         $branches = Branch::where('is_active', true)->orderBy('name')->get();
 
         return view('guest.product', compact('product', 'branches'));
@@ -116,7 +130,7 @@ class StorefrontController extends Controller
         $wishlist = Wishlist::firstOrCreate(['user_id' => $request->user()->id]);
 
         return view('customer.wishlist', [
-            'products' => $wishlist->products()->with(['category', 'variants.inventories.branch'])->latest()->paginate(12),
+            'products' => $wishlist->products()->with(['category', 'categories', 'variants.inventories.branch'])->latest()->paginate(12),
         ]);
     }
 
@@ -127,26 +141,48 @@ class StorefrontController extends Controller
 
     public function updateProfile(Request $request): RedirectResponse
     {
+        if (is_string($request->input('email'))) {
+            $request->merge(['email' => Str::lower(trim($request->input('email')))]);
+        }
+
+        $user = $request->user();
         $data = $request->validate([
             'name' => ['required', 'string', 'max:120'],
-            'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($request->user()->id)],
+            'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($user->id)],
             'phone' => ['nullable', 'string', new IndonesianMobileNumber],
             'address' => ['nullable', 'string', 'max:1000'],
-            'current_password' => ['required_with:password', 'current_password'],
+            'current_password' => [
+                Rule::requiredIf(fn (): bool => $request->input('email') !== $user->email),
+                'required_with:password',
+                'current_password',
+            ],
             'password' => ['nullable', 'string', 'min:8', 'confirmed'],
         ]);
         $attributes = Arr::only($data, ['name', 'email', 'phone', 'address']);
         if (! empty($data['password'])) {
             $attributes['password'] = $data['password'];
         }
-        $request->user()->update($attributes);
+        $emailChanged = $data['email'] !== $user->email;
+        $user->update($attributes);
+
+        if ($emailChanged) {
+            $user->markEmailAsUnverified();
+            $user->sendEmailVerificationNotification();
+            Auth::logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+            $request->session()->put('pending_email_verification', $user->email);
+
+            return redirect()->route('verification.notice')
+                ->with('status', 'Email baru harus diverifikasi sebelum akun dapat digunakan kembali.');
+        }
 
         return back()->with('success', 'Profil berhasil diperbarui.');
     }
 
     public function toggleWishlist(Request $request, Product $product): RedirectResponse
     {
-        abort_unless($product->is_active && $product->category()->where('is_active', true)->exists(), 404);
+        abort_unless($product->is_active && $product->hasActiveCategory(), 404);
         $wishlist = Wishlist::firstOrCreate(['user_id' => $request->user()->id]);
         $wishlist->products()->toggle($product->id);
 

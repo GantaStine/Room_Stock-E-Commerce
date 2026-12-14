@@ -147,7 +147,7 @@ class CheckoutController extends Controller
 
         $midtransReady = filled(config('services.midtrans.server_key'))
             && filled(config('services.midtrans.signature_secret_key'));
-        $cart = $request->user()->cart()->with('items.variant.product.category', 'items.branch')->firstOrFail();
+        $cart = $request->user()->cart()->with('items.variant.product.categories', 'items.branch')->firstOrFail();
         if ($cart->items->isEmpty()) {
             throw ValidationException::withMessages(['cart' => 'Keranjang masih kosong.']);
         }
@@ -178,7 +178,7 @@ class CheckoutController extends Controller
         $orders = DB::transaction(function () use ($cart, $data, $request, $shippingQuotes, $midtransReady): array {
             $lockedCart = Cart::whereKey($cart->id)->lockForUpdate()->firstOrFail();
             $items = $lockedCart->items()
-                ->with('variant.product.category', 'branch')
+                ->with('variant.product.categories', 'branch')
                 ->lockForUpdate()
                 ->get();
             $branchIds = $items->pluck('branch_id')->unique()->sort()->values();
@@ -228,7 +228,7 @@ class CheckoutController extends Controller
             foreach ($items as $item) {
                 $variant = $item->variant;
                 abort_unless(
-                    $variant->is_active && $variant->product->is_active && $variant->product->category->is_active,
+                    $variant->is_active && $variant->product->is_active && $variant->product->hasActiveCategory(),
                     422,
                     'Salah satu produk sudah tidak tersedia.'
                 );

@@ -40,12 +40,102 @@
 
 @if($page === 'stock')
 <section class="admin-section" id="stok">
-    <h2>Stok per cabang</h2>
+    <div class="admin-section-heading"><div><h2>Stok per cabang</h2><p class="muted">Cari berdasarkan produk, merek, SKU, ukuran, atau warna sebelum mencatat stok fisik.</p></div></div>
+    <form class="filter-bar stock-search" method="get" action="{{ route('admin.stock.index') }}">
+        <label class="sr-only" for="stock-search-input">Cari produk atau SKU</label>
+        <input id="stock-search-input" type="search" name="q" value="{{ $stockSearch }}" placeholder="Cari produk, merek, SKU, ukuran, warna">
+        @if(auth()->user()->role === 'owner')
+            <label class="sr-only" for="stock-branch-filter">Filter cabang</label>
+            <select id="stock-branch-filter" name="branch_id"><option value="">Semua cabang</option>@foreach($branches as $branch)<option value="{{ $branch->id }}" @selected($branchId === $branch->id)>{{ $branch->name }}</option>@endforeach</select>
+        @endif
+        <button class="button button-small" type="submit">Cari stok</button>
+        @if($stockSearch || $branchId)
+            <a class="text-link" href="{{ route('admin.stock.index') }}">Hapus filter</a>
+        @endif
+    </form>
+    @php
+        $bulkSelectedBranchIds = collect(old('branch_ids', $bulkDefaultBranchIds))
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    @endphp
+    <form class="stock-distribution-form" method="post" action="{{ route('admin.inventory.distribute') }}">
+        @csrf
+        <div>
+            <h3>Tambah stok total sekaligus</h3>
+            <p class="muted">Pilih satu produk atau semua produk aktif dan cabang tujuan. Total dibagi rata ke seluruh ukuran/warna aktif; antar kombinasi bisa berbeda satu unit karena pembulatan sisa.</p>
+        </div>
+        <div class="admin-form-grid">
+            <label class="field">
+                <span>Produk</span>
+                <select name="product_id" required>
+                    <option value="">Pilih produk</option>
+                    <option value="all" @selected(old('product_id') === 'all')>Semua produk aktif</option>
+                    @foreach($stockProducts as $product)
+                        <option value="{{ $product->id }}" @selected(old('product_id') == $product->id)>{{ $product->name }}</option>
+                    @endforeach
+                </select>
+            </label>
+            <label class="field">
+                <span>Total unit yang diterima</span>
+                <input type="number" name="total_quantity" min="1" max="1000000" value="{{ old('total_quantity') }}" required>
+            </label>
+            <label class="field">
+                <span>Alasan (opsional)</span>
+                <input name="notes" maxlength="500" value="{{ old('notes') }}" placeholder="Contoh: Stok barang masuk">
+            </label>
+        </div>
+        <fieldset class="stock-distribution-branches">
+            <legend>Cabang tujuan</legend>
+            <div class="admin-category-options">
+                @foreach($stockBranches as $branch)
+                    <label>
+                        <input type="checkbox" name="branch_ids[]" value="{{ $branch->id }}" @checked(in_array($branch->id, $bulkSelectedBranchIds, true))>
+                        <span>{{ $branch->name }}</span>
+                    </label>
+                @endforeach
+            </div>
+        </fieldset>
+        <button class="button" type="submit">Bagikan total stok</button>
+    </form>
+    <form class="stock-bulk-adjustments" method="post" action="{{ route('admin.inventory.bulk-adjust') }}">@csrf
     <div class="table-wrap"><table><thead><tr><th>Cabang</th><th>Produk / SKU</th><th>Fisik</th><th>Ditahan</th><th>Transit masuk</th><th>Tersedia</th><th>Penyesuaian stok</th></tr></thead><tbody>
     @forelse($inventory as $stock)
-        <tr><td>{{ $stock->branch->name }}</td><td><strong>{{ $stock->variant->product?->name ?? 'Produk diarsipkan' }}</strong><br><span class="muted">{{ $stock->variant->sku }}</span></td><td>{{ $stock->qty_on_hand }}</td><td>{{ $stock->qty_reserved }}</td><td>{{ $stock->qty_transit }}</td><td><strong>{{ $stock->qty_available }}</strong></td><td><form class="tiny-form" method="post" action="{{ route('admin.inventory.adjust', $stock->variant) }}">@csrf<input type="hidden" name="branch_id" value="{{ $stock->branch_id }}"><input type="number" name="quantity" placeholder="+/- unit" min="-10000" max="10000" required><input name="notes" placeholder="Alasan penyesuaian (opsional)"><button class="button button-small">Simpan</button></form></td></tr>
-    @empty<tr><td colspan="7">Belum ada data stok. Tambahkan produk dan SKU terlebih dahulu.</td></tr>@endforelse
+        <tr>
+            <td>{{ $stock->branch->name }}</td>
+            <td><strong>{{ $stock->variant->product?->name ?? 'Produk diarsipkan' }}</strong><br><span class="muted">{{ $stock->variant->sku }}</span>@if($stock->variant->size || $stock->variant->color)<br><span class="muted">{{ $stock->variant->size ?: 'All Size' }}@if($stock->variant->color) · {{ $stock->variant->color }}@endif</span>@endif</td>
+            <td>{{ $stock->qty_on_hand }}</td>
+            <td>{{ $stock->qty_reserved }}</td>
+            <td>{{ $stock->qty_transit }}</td>
+            <td><strong>{{ $stock->qty_available }}</strong></td>
+            <td>
+                <div class="stock-adjustment-fields">
+                    <input type="hidden" name="adjustments[{{ $loop->index }}][inventory_id]" value="{{ $stock->id }}">
+                    <label class="sr-only" for="stock-quantity-{{ $stock->id }}">Perubahan stok {{ $stock->variant->sku }} di {{ $stock->branch->name }}</label>
+                    <input id="stock-quantity-{{ $stock->id }}" type="number" name="adjustments[{{ $loop->index }}][quantity]" value="{{ old('adjustments.'.$loop->index.'.quantity') }}" placeholder="+/- unit" min="-10000" max="10000">
+                    <label class="sr-only" for="stock-notes-{{ $stock->id }}">Alasan penyesuaian {{ $stock->variant->sku }} di {{ $stock->branch->name }}</label>
+                    <input id="stock-notes-{{ $stock->id }}" name="adjustments[{{ $loop->index }}][notes]" value="{{ old('adjustments.'.$loop->index.'.notes') }}" placeholder="Alasan (opsional)" maxlength="500">
+                </div>
+            </td>
+        </tr>
+    @empty
+        <tr>
+            <td colspan="7">
+                @if($stockSearch)
+                    Tidak ada SKU yang cocok dengan pencarian Anda.
+                @else
+                    Belum ada data stok. Tambahkan produk dan varian terlebih dahulu.
+                @endif
+            </td>
+        </tr>
+    @endforelse
     </tbody></table></div>
+    @if($inventory->isNotEmpty())
+        <div class="stock-bulk-actions">
+            <p class="muted">Isi perubahan pada SKU yang diperlukan; baris kosong akan dilewati. Alasan disimpan bersama riwayat penyesuaian.</p>
+            <button class="button" type="submit">Simpan semua penyesuaian</button>
+        </div>
+    @endif
+    </form>
 </section>
 @endif
 
@@ -78,27 +168,37 @@
 <section class="admin-section" id="produk">
     <div class="admin-section-heading"><div><h2>Produk</h2><p class="muted">Kelola informasi produk dan setiap kombinasi SKU dari kartu produk.</p></div></div>
     <details class="admin-create-panel">
-        <summary>Tambah produk dan SKU pertama</summary>
-        <form class="form-card" method="post" action="{{ route('admin.products.store') }}" enctype="multipart/form-data">
+        <summary>Tambah produk dan banyak varian</summary>
+        <form class="form-card" method="post" action="{{ route('admin.products.store') }}" enctype="multipart/form-data" data-variant-matrix-form>
             @csrf
             <div class="admin-form-grid">
                 <label class="field"><span>Nama produk</span><input name="name" value="{{ old('name') }}" required></label>
-                <label class="field"><span>Kategori</span><select name="category_id" required>@foreach($categories as $category)<option value="{{ $category->id }}" @selected(old('category_id') == $category->id)>{{ $category->name }}</option>@endforeach</select></label>
                 <label class="field"><span>Merek (opsional)</span><input name="brand" value="{{ old('brand') }}"></label>
                 <label class="field"><span>Harga jual (Rp)</span><input name="price" type="number" min="0" step="1000" value="{{ old('price') }}" required></label>
                 <label class="field"><span>Deskripsi (opsional)</span><textarea name="description">{{ old('description') }}</textarea></label>
-                <label class="field"><span>Foto (opsional, maks 5 MB)</span><input type="file" name="image" accept="image/jpeg,image/png,image/webp"></label>
             </div>
+            @php
+                $createCategoryIds = collect(old('category_ids', old('category_id') ? [old('category_id')] : []))
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+            @endphp
+            @include('admin.partials.product-category-fields', ['productCategories' => $productCategories, 'selectedCategoryIds' => $createCategoryIds])
+            @include('admin.partials.product-gallery-fields', ['galleryProduct' => null])
             <fieldset class="admin-variant-create">
-                <legend>SKU pertama</legend>
+                <legend>Varian ukuran, warna, dan SKU</legend>
                 <div class="admin-form-grid">
-                    <label class="field"><span>SKU unik</span><input name="sku" value="{{ old('sku') }}" required></label>
-                    <label class="field"><span>Ukuran / tipe (opsional)</span><input name="size" value="{{ old('size') }}"></label>
-                    <label class="field"><span>Warna (opsional)</span><input name="color" value="{{ old('color') }}"></label>
-                    <label class="field"><span>Harga pokok / SKU (Rp)</span><input name="cost_price" type="number" min="0" step="1000" value="{{ old('cost_price') }}" required></label>
+                    <label class="field"><span>Jenis ukuran</span><select name="size_profile" data-size-profile><option value="apparel" @selected(old('size_profile', 'apparel') === 'apparel')>Pakaian — XS sampai XXL</option><option value="shoes" @selected(old('size_profile') === 'shoes')>Sepatu — nomor</option><option value="accessories" @selected(old('size_profile') === 'accessories')>Aksesori — All Size</option><option value="custom" @selected(old('size_profile') === 'custom')>Ukuran khusus</option></select></label>
+                    <label class="field"><span>Daftar ukuran</span><input name="sizes" value="{{ old('sizes', 'S, M, L, XL') }}" data-sizes-input required><small>Pisahkan dengan koma. Bisa diubah sesuai produk.</small></label>
+                    <label class="field"><span>Daftar warna (opsional)</span><input name="colors" value="{{ old('colors') }}" data-colors-input placeholder="Hitam, Putih, Navy"><small>Kosongkan jika produk tidak memiliki pilihan warna.</small></label>
+                    <label class="field"><span>Kode dasar SKU</span><input name="sku_prefix" value="{{ old('sku_prefix') }}" data-sku-prefix placeholder="Contoh: VANS-01" required><small>SKU dibuat otomatis, misalnya VANS-01-44-BIRU.</small></label>
+                    <label class="field"><span>Harga pokok (berlaku untuk semua varian)</span><input name="cost_price" type="number" min="0" step="1000" value="{{ old('cost_price') }}" required></label>
+                </div>
+                <div class="variant-matrix" data-variant-matrix>
+                    <p class="field-hint" data-variant-count>Pratinjau kombinasi ukuran dan warna.</p>
+                    <div class="table-wrap"><table><thead><tr><th>Pakai</th><th>Ukuran</th><th>Warna</th><th>SKU otomatis</th></tr></thead><tbody data-variant-rows></tbody></table></div>
                 </div>
             </fieldset>
-            <p class="field-hint">Tambahkan satu SKU untuk setiap kombinasi ukuran dan warna yang benar-benar tersedia.</p>
+            <p class="field-hint">Centang kombinasi yang benar-benar dijual. Stok awal dibuat nol dan diisi terpisah pada halaman Stok cabang.</p>
             <button class="button">Simpan produk</button>
         </form>
     </details>
@@ -107,20 +207,27 @@
         @forelse($products as $product)
             <article class="admin-product-card" id="produk-{{ $product->id }}">
                 <header class="admin-product-heading">
-                    <div><h4>{{ $product->name }}</h4><p>{{ $product->category->name }} · {{ $product->is_active ? 'Aktif' : 'Nonaktif' }}</p></div>
+                    <div><h4>{{ $product->name }}</h4><p>{{ $product->categories->pluck('name')->join(', ') }} · {{ $product->is_active ? 'Aktif' : 'Nonaktif' }}</p></div>
                     <strong>Rp {{ number_format((float) $product->price, 0, ',', '.') }}</strong>
                 </header>
-                <form class="admin-product-edit" method="post" action="{{ route('admin.products.update', $product) }}">
+                <form class="admin-product-edit" method="post" action="{{ route('admin.products.update', $product) }}" enctype="multipart/form-data">
                     @csrf
                     @method('PATCH')
+                    <input type="hidden" name="category_form_product_id" value="{{ $product->id }}">
                     <div class="admin-form-grid">
                         <label class="field"><span>Nama produk</span><input name="name" value="{{ $product->name }}" required></label>
-                        <label class="field"><span>Kategori</span><select name="category_id" required>@foreach($categories as $category)<option value="{{ $category->id }}" @selected($product->category_id === $category->id)>{{ $category->name }}</option>@endforeach</select></label>
                         <label class="field"><span>Merek</span><input name="brand" value="{{ $product->brand }}"></label>
                         <label class="field"><span>Harga jual (Rp)</span><input type="number" name="price" value="{{ $product->price }}" min="0" step="1000" required></label>
                         <label class="field"><span>Deskripsi</span><textarea name="description">{{ $product->description }}</textarea></label>
                         <label class="field"><span>Status</span><select name="is_active"><option value="1" @selected($product->is_active)>Aktif</option><option value="0" @selected(!$product->is_active)>Nonaktif</option></select></label>
                     </div>
+                    @php
+                        $editCategoryIds = old('category_form_product_id') == $product->id
+                            ? collect(old('category_ids', []))->map(fn ($id) => (int) $id)->all()
+                            : $product->categories->where('is_active', true)->pluck('id')->map(fn ($id) => (int) $id)->all();
+                    @endphp
+                    @include('admin.partials.product-category-fields', ['productCategories' => $productCategories, 'selectedCategoryIds' => $editCategoryIds])
+                    @include('admin.partials.product-gallery-fields', ['galleryProduct' => $product])
                     <button class="button button-small">Simpan informasi produk</button>
                 </form>
                 <section class="admin-variant-list" aria-label="SKU {{ $product->name }}">
@@ -141,32 +248,132 @@
                                 </div>
                                 <button class="button button-small">Simpan SKU</button>
                             </form>
+                            <form class="admin-variant-delete" method="post" action="{{ route('admin.variants.destroy', $variant) }}">
+                                @csrf
+                                @method('DELETE')
+                                <span class="field-hint">SKU dengan stok atau riwayat akan dinonaktifkan, bukan dihapus.</span>
+                                <button class="button button-danger button-small" onclick="return confirm('Hapus SKU ini? Jika sudah punya stok atau riwayat, SKU akan dinonaktifkan.')">Hapus SKU</button>
+                            </form>
                         </details>
                     @endforeach
                     <details class="admin-add-variant">
-                        <summary>Tambah ukuran / warna</summary>
-                        <form class="admin-variant-edit" method="post" action="{{ route('admin.products.variants.store', $product) }}">
+                        <summary>Tambah banyak ukuran / warna</summary>
+                        <form class="admin-variant-edit" method="post" action="{{ route('admin.products.variants.bulk-store', $product) }}" data-variant-matrix-form>
                             @csrf
                             <div class="admin-form-grid">
-                                <label class="field"><span>SKU unik</span><input name="sku" required></label>
-                                <label class="field"><span>Ukuran / tipe</span><input name="size"></label>
-                                <label class="field"><span>Warna</span><input name="color"></label>
-                                <label class="field"><span>Harga pokok (Rp)</span><input type="number" name="cost_price" min="0" step="1000" required></label>
+                                <label class="field"><span>Jenis ukuran</span><select name="size_profile" data-size-profile><option value="apparel">Pakaian — XS sampai XXL</option><option value="shoes">Sepatu — nomor</option><option value="accessories">Aksesori — All Size</option><option value="custom">Ukuran khusus</option></select></label>
+                                <label class="field"><span>Daftar ukuran</span><input name="sizes" value="S, M, L, XL" data-sizes-input required><small>Pisahkan ukuran dengan koma.</small></label>
+                                <label class="field"><span>Daftar warna (opsional)</span><input name="colors" data-colors-input placeholder="Hitam, Putih, Navy"></label>
+                                <label class="field"><span>Kode dasar SKU</span><input name="sku_prefix" data-sku-prefix placeholder="Contoh: VANS-01" required></label>
+                                <label class="field"><span>Harga pokok (berlaku untuk semua varian)</span><input type="number" name="cost_price" min="0" step="1000" required></label>
                                 <label class="field"><span>Harga khusus (opsional)</span><input type="number" name="price_override" min="0" step="1000"></label>
                             </div>
-                            <button class="button button-light button-small">Simpan SKU baru</button>
+                            <div class="variant-matrix" data-variant-matrix>
+                                <p class="field-hint" data-variant-count>Pratinjau kombinasi ukuran dan warna.</p>
+                                <div class="table-wrap"><table><thead><tr><th>Pakai</th><th>Ukuran</th><th>Warna</th><th>SKU otomatis</th></tr></thead><tbody data-variant-rows></tbody></table></div>
+                            </div>
+                            <button class="button button-light button-small">Simpan seluruh varian</button>
                         </form>
                     </details>
                 </section>
-                <form class="admin-product-archive" method="post" action="{{ route('admin.products.destroy', $product) }}">@csrf @method('DELETE')<button class="button button-danger button-small" onclick="return confirm('Arsipkan produk ini?')">Arsipkan produk</button></form>
+                <form class="admin-product-archive" method="post" action="{{ route('admin.products.destroy', $product) }}">@csrf @method('DELETE')<button class="button button-danger button-small" onclick="return confirm('Hapus produk ini? Produk yang memiliki stok atau riwayat akan diarsipkan agar catatan lama tetap aman.')">Hapus produk</button></form>
             </article>
         @empty
-            <p class="empty-state">Belum ada produk. Gunakan tombol “Tambah produk dan SKU pertama” untuk memulai.</p>
+            <p class="empty-state">Belum ada produk. Gunakan tombol “Tambah produk dan banyak varian” untuk memulai.</p>
         @endforelse
         <div class="pagination">{{ $products->links() }}</div>
     </div>
 </section>
 <script>
+document.querySelectorAll('form[data-variant-matrix-form]').forEach((form) => {
+    const sizesInput = form.querySelector('[data-sizes-input]');
+    const colorsInput = form.querySelector('[data-colors-input]');
+    const prefixInput = form.querySelector('[data-sku-prefix]');
+    const profileSelect = form.querySelector('[data-size-profile]');
+    const rows = form.querySelector('[data-variant-rows]');
+    const count = form.querySelector('[data-variant-count]');
+    if (!(sizesInput instanceof HTMLInputElement) || !(colorsInput instanceof HTMLInputElement) ||
+        !(prefixInput instanceof HTMLInputElement) || !(rows instanceof HTMLTableSectionElement) ||
+        !(count instanceof HTMLElement)) {
+        return;
+    }
+
+    const sizePresets = {
+        apparel: 'XS, S, M, L, XL, XXL',
+        shoes: '36, 37, 38, 39, 40, 41, 42, 43, 44, 45',
+        accessories: 'All Size',
+        custom: '',
+    };
+    const splitOptions = (value) => [...new Set(value.split(',').map((item) => item.trim()).filter(Boolean))];
+    const skuPart = (value) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()
+        .replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+    const renderRows = () => {
+        rows.replaceChildren();
+        const sizes = splitOptions(sizesInput.value);
+        const colors = splitOptions(colorsInput.value);
+        const totalCombinations = sizes.length * Math.max(colors.length, 1);
+        if (totalCombinations > 120) {
+            count.textContent = 'Maksimal 120 kombinasi per penyimpanan. Kurangi pilihan ukuran atau warna.';
+            return;
+        }
+        const combinations = sizes.flatMap((size) => (colors.length ? colors : ['']).map((color) => ({ size, color })));
+        count.textContent = combinations.length
+            ? `${combinations.length} kombinasi dibuat. Hapus centang untuk kombinasi yang tidak dijual.`
+            : 'Masukkan setidaknya satu ukuran.';
+
+        combinations.forEach(({ size, color }, index) => {
+            const row = document.createElement('tr');
+            const checkboxCell = document.createElement('td');
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.checked = true;
+            checkbox.setAttribute('aria-label', `Gunakan ukuran ${size}${color ? ` warna ${color}` : ''}`);
+
+            const sizeCell = document.createElement('td');
+            sizeCell.textContent = size;
+            const colorCell = document.createElement('td');
+            colorCell.textContent = color || '—';
+            const skuCell = document.createElement('td');
+            const sku = [prefixInput.value.trim().toUpperCase(), skuPart(size), color ? skuPart(color) : '']
+                .filter(Boolean).join('-');
+            skuCell.textContent = sku || 'Kode SKU akan dibuat';
+
+            checkbox.addEventListener('change', () => {
+                row.querySelectorAll('input[type="hidden"]').forEach((input) => { input.disabled = !checkbox.checked; });
+            });
+            checkboxCell.append(checkbox);
+            for (const [field, value] of [['size', size], ['color', color]]) {
+                const hidden = document.createElement('input');
+                hidden.type = 'hidden';
+                hidden.name = `variants[${index}][${field}]`;
+                hidden.value = value;
+                hidden.disabled = !checkbox.checked;
+                checkboxCell.append(hidden);
+            }
+            row.append(checkboxCell, sizeCell, colorCell, skuCell);
+            rows.append(row);
+        });
+
+    };
+
+    for (const input of [sizesInput, colorsInput, prefixInput]) {
+        input.addEventListener('input', renderRows);
+    }
+    profileSelect?.addEventListener('change', () => {
+        sizesInput.value = sizePresets[profileSelect.value] ?? '';
+        renderRows();
+    });
+    form.addEventListener('submit', (event) => {
+        if (splitOptions(sizesInput.value).length * Math.max(splitOptions(colorsInput.value).length, 1) > 120 ||
+            rows.querySelectorAll('input[type="hidden"]:not(:disabled)[name$="[size]"]').length === 0) {
+            event.preventDefault();
+            count.textContent = 'Periksa jumlah kombinasi dan pilih setidaknya satu varian.';
+        }
+    });
+    renderRows();
+});
+
 const productAnchor=window.location.hash;
 if(productAnchor){
     const target=document.querySelector(productAnchor);
@@ -323,7 +530,7 @@ document.querySelectorAll('.use-branch-location').forEach((button)=>{
 <section class="admin-section" id="voucher">
     <h2>Voucher promosi</h2>
     <form class="form-card" method="post" action="{{ route('admin.vouchers.store') }}">@csrf<h3>Buat voucher baru</h3>
-        <div class="form-grid"><label class="field"><span>Kode</span><input name="code" placeholder="ROOMSTOCK10" required></label><label class="field"><span>Nama promo</span><input name="name" required></label></div>
+        <div class="form-grid"><label class="field"><span>Kode</span><input name="code" placeholder="KODEPROMO" required></label><label class="field"><span>Nama promo</span><input name="name" required></label></div>
         <div class="form-grid"><label class="field"><span>Jenis diskon</span><select name="discount_type"><option value="percent">Persentase (%)</option><option value="amount">Nominal (Rp)</option></select></label><label class="field"><span>Nilai diskon</span><input name="discount_value" type="number" step="1000" min="1" required></label></div>
         <div class="form-grid"><label class="field"><span>Minimum belanja (Rp)</span><input name="minimum_purchase" type="number" min="0" value="0" required></label><label class="field"><span>Batas penggunaan</span><input name="usage_limit" type="number" min="1"></label></div>
         <label class="field"><span>Berakhir pada (opsional)</span><input name="ends_at" type="date"></label><button class="button">Simpan voucher</button>

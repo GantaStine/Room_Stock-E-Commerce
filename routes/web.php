@@ -6,6 +6,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CartController;
 use App\Http\Controllers\CheckoutController;
 use App\Http\Controllers\MidtransController;
+use App\Http\Controllers\SocialAuthController;
 use App\Http\Controllers\StorefrontController;
 use Illuminate\Support\Facades\Route;
 
@@ -17,9 +18,30 @@ Route::get('/produk/{product:slug}', [StorefrontController::class, 'product'])->
 Route::middleware('guest')->group(function (): void {
     Route::get('/masuk', [AuthController::class, 'loginForm'])->name('login');
     Route::post('/masuk', [AuthController::class, 'login'])->name('login.submit');
+    Route::get('/lupa-password', [AuthController::class, 'passwordRequestForm'])->name('password.request');
+    Route::post('/lupa-password', [AuthController::class, 'sendPasswordResetLink'])
+        ->middleware('throttle:6,1')
+        ->name('password.email');
+    Route::get('/reset-password/{token}', [AuthController::class, 'passwordResetForm'])->name('password.reset');
+    Route::post('/reset-password', [AuthController::class, 'resetPassword'])
+        ->middleware('throttle:6,1')
+        ->name('password.update');
+    Route::get('/masuk/{provider}', [SocialAuthController::class, 'redirect'])
+        ->where('provider', 'google')
+        ->name('social.redirect');
+    Route::match(['get', 'post'], '/masuk/{provider}/callback', [SocialAuthController::class, 'callback'])
+        ->where('provider', 'google')
+        ->name('social.callback');
     Route::get('/daftar', [AuthController::class, 'registerForm'])->name('register');
-    Route::post('/daftar', [AuthController::class, 'register'])->name('register.submit');
+    Route::post('/daftar', [AuthController::class, 'register'])->middleware('throttle:6,1')->name('register.submit');
 });
+Route::get('/email/verifikasi', [AuthController::class, 'verificationNotice'])->name('verification.notice');
+Route::get('/email/verifikasi/{id}/{hash}', [AuthController::class, 'verifyEmail'])
+    ->middleware(['signed', 'throttle:6,1'])
+    ->name('verification.verify');
+Route::post('/email/verifikasi/kirim-ulang', [AuthController::class, 'resendVerificationEmail'])
+    ->middleware('throttle:6,1')
+    ->name('verification.send');
 Route::post('/keluar', [AuthController::class, 'logout'])->middleware('auth')->name('logout');
 Route::post('/midtrans/notifications', [MidtransController::class, 'notification'])
     ->middleware('throttle:60,1')
@@ -77,11 +99,15 @@ Route::prefix('admin')->name('admin.')->group(function (): void {
         Route::post('/produk', [AdminController::class, 'storeProduct'])->name('products.store');
         Route::patch('/produk/{product}', [AdminController::class, 'updateProduct'])->name('products.update');
         Route::post('/produk/{product}/varian', [AdminController::class, 'storeVariant'])->name('products.variants.store');
+        Route::post('/produk/{product}/varian/massal', [AdminController::class, 'storeVariants'])->name('products.variants.bulk-store');
         Route::delete('/produk/{product}', [AdminController::class, 'deleteProduct'])->name('products.destroy');
         Route::patch('/sku/{variant}', [AdminController::class, 'updateVariant'])->name('variants.update');
+        Route::delete('/sku/{variant}', [AdminController::class, 'deleteVariant'])->name('variants.destroy');
         Route::post('/kategori', [AdminController::class, 'storeCategory'])->name('categories.store');
         Route::patch('/kategori/{category}', [AdminController::class, 'updateCategory'])->name('categories.update');
         Route::delete('/kategori/{category}', [AdminController::class, 'deleteCategory'])->name('categories.destroy');
+        Route::post('/stok/penyesuaian', [AdminController::class, 'adjustStockBulk'])->name('inventory.bulk-adjust');
+        Route::post('/stok/penambahan-massal', [AdminController::class, 'distributeStock'])->name('inventory.distribute');
         Route::post('/stok/{variant}', [AdminController::class, 'adjustStock'])->name('inventory.adjust');
         Route::get('/pembayaran/{payment}/bukti', [AdminController::class, 'paymentProof'])->name('payments.proof');
         Route::post('/pembayaran/{payment}/verifikasi', [AdminController::class, 'verifyPayment'])->name('payments.verify');

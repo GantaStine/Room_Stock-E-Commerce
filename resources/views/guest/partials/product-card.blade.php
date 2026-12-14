@@ -8,7 +8,6 @@
     </a>
     <div class="product-info">
         <h3><a href="{{ route('store.product', $product->slug) }}">{{ $product->name }}</a></h3>
-        <span class="product-sizes">{{ $product->variants->where('is_active', true)->map(fn ($variant) => trim(($variant->size ?: 'All Size').($variant->color ? ' · '.$variant->color : '')))->unique()->join(' · ') }}</span>
         <div class="price">Rp {{ number_format((float) $product->price, 0, ',', '.') }}</div>
         <div class="product-actions">
             <a class="text-link" href="{{ route('store.product', $product->slug) }}">Detail produk</a>

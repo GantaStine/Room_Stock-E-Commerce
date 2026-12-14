@@ -32,8 +32,8 @@ class CartController extends Controller
             'branch_id' => ['required', Rule::exists('branches', 'id')->where('is_active', true)],
             'quantity' => ['required', 'integer', 'between:1,20'],
         ]);
-        $variant = ProductVariant::with('product.category')->where('is_active', true)->findOrFail($data['variant_id']);
-        abort_unless($variant->product->is_active && $variant->product->category->is_active, 404);
+        $variant = ProductVariant::with('product.categories')->where('is_active', true)->findOrFail($data['variant_id']);
+        abort_unless($variant->product->is_active && $variant->product->hasActiveCategory(), 404);
         $cart = $this->cart($request);
         $inventory = Inventory::where('branch_id', $data['branch_id'])
             ->where('product_variant_id', $variant->id)
@@ -68,8 +68,8 @@ class CartController extends Controller
 
         DB::transaction(function () use ($cart, $item, $data): void {
             $cartItem = $cart->items()->whereKey($item)->lockForUpdate()->firstOrFail();
-            $variant = $cartItem->variant()->with('product.category')->firstOrFail();
-            abort_unless($variant->is_active && $variant->product->is_active && $variant->product->category->is_active, 404);
+            $variant = $cartItem->variant()->with('product.categories')->firstOrFail();
+            abort_unless($variant->is_active && $variant->product->is_active && $variant->product->hasActiveCategory(), 404);
 
             $duplicateItem = $cart->items()
                 ->where('product_variant_id', $variant->id)

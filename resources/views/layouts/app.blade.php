@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="{{ asset('css/roomstock.css') }}">
+    <link rel="stylesheet" href="{{ asset('css/roomstock.css') }}?v={{ filemtime(public_path('css/roomstock.css')) }}">
 </head>
 <body class="{{ request()->routeIs('admin.*') ? 'admin-shell' : 'store-shell' }}">
 <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
@@ -22,13 +22,13 @@
         <div class="header-actions">
             @auth
                 @if(auth()->user()->role === 'customer')
-                    <a class="header-action-link" href="{{ route('wishlist.index') }}">
+                    <a class="header-action-link header-action-favorite" href="{{ route('wishlist.index') }}" aria-label="Favorit">
                         <svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 8.7c0 5.2-8.8 10.1-8.8 10.1S3.2 13.9 3.2 8.7a4.2 4.2 0 0 1 7.3-2.8L12 7.5l1.5-1.6a4.2 4.2 0 0 1 7.3 2.8Z"/></svg>
-                        Favorit
+                        <span>Favorit</span>
                     </a>
-                    <a class="header-action-cart" href="{{ route('cart.index') }}">
+                    <a class="header-action-cart" href="{{ route('cart.index') }}" aria-label="Keranjang">
                         <svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2l2.1 11.1a2 2 0 0 0 2 1.6h8.5a2 2 0 0 0 1.9-1.4L21 8H6"/><circle cx="10" cy="20" r="1"/><circle cx="18" cy="20" r="1"/></svg>
-                        Keranjang
+                        <span>Keranjang</span>
                     </a>
                 @elseif(auth()->user()->isStaff() && session('admin_otp_verified'))
                     <a class="header-action-cart" href="{{ route('admin.dashboard') }}">Panel Admin</a>
@@ -43,7 +43,7 @@
         <nav class="main-nav" aria-label="Navigasi utama">
             <a href="{{ route('store.home') }}" @if(request()->routeIs('store.home')) aria-current="page" @endif>Beranda</a><a href="{{ route('store.catalog') }}" @if(request()->routeIs('store.catalog', 'store.product')) aria-current="page" @endif>Katalog</a>
             @foreach($navCategories as $navCategory)
-                <a href="{{ route('store.catalog', ['category' => $navCategory->slug]) }}" @if(request('category') === $navCategory->slug) aria-current="page" @endif>{{ $navCategory->name }}</a>
+                <a href="{{ route('store.catalog', ['category' => $navCategory->slug]) }}" @if(request('category') === $navCategory->slug || in_array($navCategory->slug, (array) request('categories', []), true)) aria-current="page" @endif>{{ $navCategory->name }}</a>
             @endforeach
             <a href="{{ route('store.about') }}" @if(request()->routeIs('store.about')) aria-current="page" @endif>Tentang Kami</a>
         </nav>
